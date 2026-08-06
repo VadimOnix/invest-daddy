@@ -1,0 +1,115 @@
+{
+ "planPath": "docs/superpowers/plans/2026-08-06-tinvest-mcp.md",
+ "tasks": [
+  {
+   "id": 1,
+   "subject": "Task 1: Bootstrap модуля и зависимостей",
+   "status": "pending",
+   "description": "**Goal:** Компилирующийся Go-модуль со всеми зависимостями и smoke-проверкой символов обоих SDK.\n\n**Files:**\n- Create: `go.mod`, `go.sum`, `internal/tinvest/depscheck_test.go`, `Makefile`, `.env.example`\n\n**Acceptance Criteria:**\n- [ ] `go build ./...` зелёный\n- [ ] `go test ./...` зелёный (depscheck)\n- [ ] в go.mod: mcp go-sdk v1.7.0, invest-api-go-sdk v1.40.1\n\n**Verify:** `go test ./... && go build ./...` → ok\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 1. Важно: GOPRIVATE='github.com/russianinvestments/*' при go get (proxy 404).\n\n```json:metadata\n{\"files\": [\"go.mod\", \"Makefile\", \".env.example\", \"internal/tinvest/depscheck_test.go\"], \"verifyCommand\": \"go test ./... && go build ./...\", \"acceptanceCriteria\": [\"go build green\", \"go test green\", \"deps pinned\"], \"modelTier\": \"mechanical\"}\n```"
+  },
+  {
+   "id": 2,
+   "subject": "Task 2: Money-хелперы {units,nano}⇄float64",
+   "status": "pending",
+   "blockedBy": [
+    1
+   ],
+   "description": "**Goal:** Единственное место конвертации {units,nano} ⇄ float64.\n\n**Files:**\n- Create: `internal/tinvest/money.go`\n- Test: `internal/tinvest/money_test.go`\n\n**Acceptance Criteria:**\n- [ ] MoneyToFloat/QuotationToFloat: nil → 0; отрицательные корректны\n- [ ] FloatToQuotation округляет до наносов и переносит 1e9 в units\n\n**Verify:** `go test ./internal/tinvest/ -v` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 2.\n\n```json:metadata\n{\"files\": [\"internal/tinvest/money.go\", \"internal/tinvest/money_test.go\"], \"verifyCommand\": \"go test ./internal/tinvest/ -v\", \"acceptanceCriteria\": [\"nil-safe\", \"negatives\", \"nano carry\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 3,
+   "subject": "Task 3: Конфигурация из env",
+   "status": "pending",
+   "blockedBy": [
+    1
+   ],
+   "description": "**Goal:** Загрузка и валидация всей конфигурации; выбор токена/эндпоинта; kill switch.\n\n**Files:**\n- Create: `internal/config/config.go`\n- Test: `internal/config/config_test.go`\n\n**Acceptance Criteria:**\n- [ ] обязательны: MCP_SECRET (≥32), RO-токен (или sandbox-токен при TINVEST_SANDBOX=true)\n- [ ] TRADING_ENABLED=true требует TRADE-токен и ALLOWED_TRADE_ACCOUNT_ID\n- [ ] пустой INSTRUMENT_WHITELIST ⇒ TradingAllowed()=false\n- [ ] существующий KILL_SWITCH_FILE ⇒ TradingAllowed()=false\n- [ ] sandbox=true ⇒ endpoint sandbox-invest-public-api.tbank.ru:443, токены = sandbox\n\n**Verify:** `go test ./internal/config/ -v` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 3.\n\n```json:metadata\n{\"files\": [\"internal/config/config.go\", \"internal/config/config_test.go\"], \"verifyCommand\": \"go test ./internal/config/ -v\", \"acceptanceCriteria\": [\"secret required\", \"trading prereqs\", \"empty whitelist blocks\", \"kill switch blocks\", \"sandbox switch\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 4,
+   "subject": "Task 4: gRPC-клиент, WithToken, retry, fake-сервер",
+   "status": "pending",
+   "blockedBy": [
+    1
+   ],
+   "description": "**Goal:** Транспортный слой: одно gRPC-соединение, токен per-call, ретраи на 429, x-app-name; fake (bufconn) для всех тестов.\n\n**Files:**\n- Create: `internal/tinvest/client.go`, `internal/tinvest/tinvesttest/fake.go`\n- Delete: `internal/tinvest/depscheck_test.go`\n- Test: `internal/tinvest/client_test.go`\n\n**Acceptance Criteria:**\n- [ ] WithToken даёт authorization: Bearer <tok> на fake\n- [ ] x-app-name в metadata\n- [ ] ResourceExhausted ретраится (макс. 3) для read; PostOrder не ретраится\n- [ ] NewClients собирает 6 сервисных клиентов\n\n**Verify:** `go test ./internal/tinvest/... -v` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 4.\n\n```json:metadata\n{\"files\": [\"internal/tinvest/client.go\", \"internal/tinvest/tinvesttest/fake.go\", \"internal/tinvest/client_test.go\"], \"verifyCommand\": \"go test ./internal/tinvest/... -v\", \"acceptanceCriteria\": [\"bearer per call\", \"x-app-name\", \"retry 429 except PostOrder\", \"6 clients\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 5,
+   "subject": "Task 5: Кэш справочника инструментов",
+   "status": "pending",
+   "blockedBy": [
+    2,
+    4
+   ],
+   "description": "**Goal:** JSON-кэш инструментов с TTL 24ч и резолвером uid/тикер → тикер, название, лотность, валюта.\n\n**Files:**\n- Create: `internal/instruments/cache.go`\n- Test: `internal/instruments/cache_test.go`\n\n**Acceptance Criteria:**\n- [ ] Ensure: fetch один раз до TTL, файл пишется\n- [ ] TTL истёк — refetch\n- [ ] Resolve по uid и уникальному тикеру; неоднозначный тикер → not found\n- [ ] файл переживает рестарт\n\n**Verify:** `go test ./internal/instruments/ -v` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 5.\n\n```json:metadata\n{\"files\": [\"internal/instruments/cache.go\", \"internal/instruments/cache_test.go\"], \"verifyCommand\": \"go test ./internal/instruments/ -v\", \"acceptanceCriteria\": [\"fetch once until TTL\", \"TTL refetch\", \"resolver\", \"file restart\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 6,
+   "subject": "Task 6: Риск-движок: аудит, счётчики, лимиты",
+   "status": "pending",
+   "blockedBy": [
+    3,
+    5
+   ],
+   "description": "**Goal:** Все серверные риск-проверки раздела 5 спеки; каждая — отдельная ошибка; аудит JSONL; персистентные дневные счётчики.\n\n**Files:**\n- Create: `internal/risk/audit.go`, `internal/risk/counters.go`, `internal/risk/engine.go`\n- Test: `internal/risk/engine_test.go`, `internal/risk/counters_test.go`\n\n**Acceptance Criteria:**\n- [ ] каждый лимит — своя ошибка (ErrAccountForbidden, ErrTradingDisabled, ErrNotWhitelisted, ErrUnsupportedCurrency, ErrOrderTooBig, ErrTooManyOrders, ErrTurnoverLimit, ErrShortForbidden, ErrInsufficientCash, ErrPositionShare)\n- [ ] счётчики переживают рестарт и сбрасываются на новую дату\n- [ ] аудит: JSON-объект на строку с ts и event\n- [ ] happy-path проходит\n\n**Verify:** `go test ./internal/risk/ -v` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 6.\n\n```json:metadata\n{\"files\": [\"internal/risk/audit.go\", \"internal/risk/counters.go\", \"internal/risk/engine.go\"], \"verifyCommand\": \"go test ./internal/risk/ -v\", \"acceptanceCriteria\": [\"distinct errors\", \"counters persist+rollover\", \"audit JSONL\", \"happy path\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 7,
+   "subject": "Task 7: MCP read: list_accounts, get_portfolio",
+   "status": "pending",
+   "blockedBy": [
+    5,
+    6
+   ],
+   "description": "**Goal:** Первые два read-инструмента с обогащением через кэш и агрегацией по классам активов.\n\n**Files:**\n- Create: `internal/mcptools/handlers.go`, `internal/mcptools/read.go`\n- Test: `internal/mcptools/read_test.go`\n\n**Acceptance Criteria:**\n- [ ] list_accounts: id/имя/тип/статус/access_level строками\n- [ ] get_portfolio: позиции с тикером и названием, стоимость, доля\n- [ ] агрегаты по классам, сумма долей ≈ 1\n- [ ] вызовы с RO-токеном\n\n**Verify:** `go test ./internal/mcptools/ -v` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 7.\n\n```json:metadata\n{\"files\": [\"internal/mcptools/handlers.go\", \"internal/mcptools/read.go\", \"internal/mcptools/read_test.go\"], \"verifyCommand\": \"go test ./internal/mcptools/ -v\", \"acceptanceCriteria\": [\"accounts strings\", \"enriched positions\", \"aggregates sum 1\", \"RO token\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 8,
+   "subject": "Task 8: MCP read: positions, prices, operations, bonds",
+   "status": "pending",
+   "blockedBy": [
+    7
+   ],
+   "description": "**Goal:** Оставшиеся четыре read-инструмента: get_positions, get_last_prices, get_operations (пагинация), get_bond_details.\n\n**Files:**\n- Modify: `internal/mcptools/read.go`\n- Test: `internal/mcptools/read2_test.go`\n\n**Acceptance Criteria:**\n- [ ] get_positions: деньги по валютам + бумаги с тикерами\n- [ ] get_last_prices по списку uid\n- [ ] get_operations: страница + has_next/next_cursor; from/to YYYY-MM-DD и RFC3339\n- [ ] get_bond_details: паспорт + будущие купоны\n\n**Verify:** `go test ./internal/mcptools/ -run 'TestGetPositions|TestGetLastPrices|TestGetOperations|TestGetBondDetails' -v` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 8.\n\n```json:metadata\n{\"files\": [\"internal/mcptools/read.go\", \"internal/mcptools/read2_test.go\"], \"verifyCommand\": \"go test ./internal/mcptools/ -v\", \"acceptanceCriteria\": [\"positions\", \"prices\", \"cursor pagination\", \"bond details\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 9,
+   "subject": "Task 9: MCP trade-инструменты, guard, идемпотентность",
+   "status": "pending",
+   "blockedBy": [
+    7
+   ],
+   "description": "**Goal:** post_limit_order, cancel_order, get_orders, get_order_state: guard счёта первой строкой, риск-цепочка до API, идемпотентный UUID, аудит.\n\n**Files:**\n- Create: `internal/mcptools/trade.go`\n- Modify: `internal/risk/engine.go` (геттер Audit())\n- Test: `internal/mcptools/trade_test.go`\n\n**Acceptance Criteria:**\n- [ ] чужой account_id — отказ до любого вызова API (fake: 0 вызовов)\n- [ ] отказ риск-движка — PostOrder не вызывается\n- [ ] kill switch — отказ торговли\n- [ ] PostOrderRequest: Quantity = ЛОТЫ, OrderId = idempotency_key, LIMIT\n- [ ] TRADE-токен для заявок, RO для снапшота\n- [ ] успех → счётчики + аудит (order_post, order_response)\n\n**Verify:** `go test ./internal/... -v` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 9.\n\n```json:metadata\n{\"files\": [\"internal/mcptools/trade.go\", \"internal/mcptools/trade_test.go\", \"internal/risk/engine.go\"], \"verifyCommand\": \"go test ./internal/... -v\", \"acceptanceCriteria\": [\"guard before API\", \"risk before API\", \"kill switch\", \"lots+idempotency\", \"token split\", \"audit+counters\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 10,
+   "subject": "Task 10: HTTP-сервер: auth, streamable MCP, main",
+   "status": "pending",
+   "blockedBy": [
+    8,
+    9
+   ],
+   "description": "**Goal:** Собранный бинарник: 401 без секрета, MCP initialize с секретом, graceful shutdown.\n\n**Files:**\n- Create: `internal/server/middleware.go`, `internal/server/server.go`, `cmd/tinvest-mcp/main.go`\n- Test: `internal/server/server_test.go`\n\n**Acceptance Criteria:**\n- [ ] без/с неверным Authorization → 401 до маршрутизации\n- [ ] Bearer <secret> → initialize 200 c tinvest-mcp\n- [ ] constant-time сравнение\n- [ ] go build ./cmd/tinvest-mcp собирается\n\n**Verify:** `go test ./internal/server/ -v && go build ./cmd/tinvest-mcp` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 10.\n\n```json:metadata\n{\"files\": [\"internal/server/middleware.go\", \"internal/server/server.go\", \"cmd/tinvest-mcp/main.go\", \"internal/server/server_test.go\"], \"verifyCommand\": \"go test ./internal/server/ -v && go build ./cmd/tinvest-mcp\", \"acceptanceCriteria\": [\"401\", \"200 initialize\", \"constant-time\", \"binary\"], \"modelTier\": \"standard\"}\n```"
+  },
+  {
+   "id": 11,
+   "subject": "Task 11: Деплой-артефакты и README",
+   "status": "pending",
+   "blockedBy": [
+    10
+   ],
+   "description": "**Goal:** systemd-юнит, конфиг cloudflared, README; статическая сборка проверена.\n\n**Files:**\n- Create: `deploy/systemd/tinvest-mcp.service`, `deploy/cloudflared/config.yml`\n- Modify: `README.md`\n\n**Acceptance Criteria:**\n- [ ] CGO_ENABLED=0 make build — статический бинарник\n- [ ] юнит: EnvironmentFile + hardening\n- [ ] cloudflared: hostname → 127.0.0.1:8080\n- [ ] README: env, запуск, kill switch, этапы 0–3\n\n**Verify:** `make build && make lint && go test ./...` → PASS\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 11.\n\n```json:metadata\n{\"files\": [\"deploy/systemd/tinvest-mcp.service\", \"deploy/cloudflared/config.yml\", \"README.md\"], \"verifyCommand\": \"make build && make lint && go test ./...\", \"acceptanceCriteria\": [\"static build\", \"hardened unit\", \"cloudflared ingress\", \"README stages\"], \"modelTier\": \"mechanical\"}\n```"
+  },
+  {
+   "id": 12,
+   "subject": "Task 12: Этап 0 — прогон в песочнице (USER GATE)",
+   "status": "pending",
+   "blockedBy": [
+    11
+   ],
+   "description": "**Goal:** Полный цикл на реальной песочнице: счёт создан и пополнен, read-инструменты отвечают, лимитка выставлена, риск-лимиты отбивают нарушения.\n\n**USER-ORDERED GATE — NON-SKIPPABLE.** This task was requested by the user in the current conversation. It MUST NOT be closed by walking around it, by declaring it \"verified inline\", or by substituting a cheaper check. Close only after every item in `acceptanceCriteria` has been re-validated independently, with output captured.\n\n**Files:**\n- Create: `cmd/sandbox-bootstrap/main.go`, `scripts/sandbox_smoke.sh`\n\n**Acceptance Criteria:**\n- [ ] sandbox-bootstrap открывает счёт и зачисляет 100 000 ₽ (вывод: account_id)\n- [ ] sandbox_smoke.sh: initialize → tools/list (10 инструментов) → list_accounts → get_portfolio → post_limit_order → get_orders, все 200 без isError, вывод содержит order-posted\n- [ ] заявка сверх MAX_ORDER_RUB отклонена (limit-rejected, текст MAX_ORDER_RUB)\n- [ ] вывод обоих прогонов сохранён\n\n**Verify:** `TINVEST_SANDBOX=true ./scripts/sandbox_smoke.sh` → SMOKE OK (нужен TINVEST_TOKEN_SANDBOX от пользователя)\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 12.\n\n```json:metadata\n{\"userGate\": true, \"tags\": [\"user-gate\"], \"requiresUserSpecification\": false, \"files\": [\"cmd/sandbox-bootstrap/main.go\", \"scripts/sandbox_smoke.sh\"], \"verifyCommand\": \"./scripts/sandbox_smoke.sh\", \"acceptanceCriteria\": [\"bootstrap opens+funds account\", \"smoke full cycle ok\", \"over-limit rejected MAX_ORDER_RUB\", \"outputs captured\"], \"requireEvidenceTokens\": [[\"order-posted\", \"SMOKE OK\"], [\"limit-rejected\", \"MAX_ORDER_RUB\"]], \"modelTier\": \"standard\"}\n```"
+  }
+ ],
+ "lastUpdated": "2026-08-06T15:02:31.276877+00:00"
+}
