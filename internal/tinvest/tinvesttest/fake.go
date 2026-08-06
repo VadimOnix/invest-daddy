@@ -43,6 +43,9 @@ type Fake struct {
 	CancelOrderFunc    func(context.Context, *investapi.CancelOrderRequest) (*investapi.CancelOrderResponse, error)
 	GetOrdersFunc      func(context.Context, *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error)
 	GetOrderStateFunc  func(context.Context, *investapi.GetOrderStateRequest) (*investapi.OrderState, error)
+
+	OpenSandboxAccountFunc func(context.Context, *investapi.OpenSandboxAccountRequest) (*investapi.OpenSandboxAccountResponse, error)
+	SandboxPayInFunc       func(context.Context, *investapi.SandboxPayInRequest) (*investapi.SandboxPayInResponse, error)
 }
 
 func (f *Fake) record(ctx context.Context, name string) {
@@ -178,6 +181,21 @@ func (f *Fake) GetOrderState(ctx context.Context, r *investapi.GetOrderStateRequ
 		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetOrderStateFunc not set")
 	}
 	return f.GetOrderStateFunc(ctx, r)
+}
+
+func (f *Fake) OpenSandboxAccount(ctx context.Context, r *investapi.OpenSandboxAccountRequest) (*investapi.OpenSandboxAccountResponse, error) {
+	f.record(ctx, "OpenSandboxAccount")
+	if f.OpenSandboxAccountFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: OpenSandboxAccountFunc not set")
+	}
+	return f.OpenSandboxAccountFunc(ctx, r)
+}
+func (f *Fake) SandboxPayIn(ctx context.Context, r *investapi.SandboxPayInRequest) (*investapi.SandboxPayInResponse, error) {
+	f.record(ctx, "SandboxPayIn")
+	if f.SandboxPayInFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: SandboxPayInFunc not set")
+	}
+	return f.SandboxPayInFunc(ctx, r)
 }
 
 // Start поднимает fake на bufconn и возвращает подключённый *grpc.ClientConn.
