@@ -1,0 +1,22 @@
+[Unit]
+Description=T-Invest MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tinvest
+Group=tinvest
+EnvironmentFile=/etc/tinvest-mcp.env
+ExecStart=/usr/local/bin/tinvest-mcp
+WorkingDirectory=/var/lib/tinvest-mcp
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/tinvest-mcp
+
+[Install]
+WantedBy=multi-user.target

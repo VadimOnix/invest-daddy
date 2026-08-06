@@ -1,0 +1,13 @@
+# Cloudflare Tunnel: входящие порты на VPS не открываются вообще.
+# Setup:
+#   cloudflared tunnel create tinvest-mcp
+#   cloudflared tunnel route dns tinvest-mcp mcp.example.com
+# Плюс Cloudflare Access: политика Service Token на hostname — второй слой
+# поверх MCP_SECRET.
+tunnel: tinvest-mcp
+credentials-file: /etc/cloudflared/tinvest-mcp.json
+
+ingress:
+  - hostname: mcp.example.com   # заменить на свой поддомен
+    service: http://127.0.0.1:8080
+  - service: http_status:404
