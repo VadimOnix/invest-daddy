@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/VadimOnix/invest-daddy/internal/tinvest/tinvesttest"
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -24,8 +26,10 @@ import (
 // файлов (счётчики/аудит) — риск-цепочка в этих тестах не подменяется, а
 // исполняется по-настоящему, ровно как в бою. overrides позволяет
 // переопределить отдельные переменные окружения (например, MAX_ORDERS_PER_DAY)
-// для тестов, которым нужен более тесный лимит.
-func tradeDepsWithEnv(t *testing.T, f *tinvesttest.Fake, overrides map[string]string) (*Handlers, *config.Config) {
+// для тестов, которым нужен более тесный лимит. Возвращает и *risk.CounterStore
+// напрямую — Engine не отдаёт его наружу, а некоторым тестам нужно
+// интроспектировать дневные счётчики, а не только наблюдаемое поведение.
+func tradeDepsWithEnv(t *testing.T, f *tinvesttest.Fake, overrides map[string]string) (*Handlers, *config.Config, *risk.CounterStore) {
 	t.Helper()
 	dir := t.TempDir()
 	m := map[string]string{
@@ -34,7 +38,7 @@ func tradeDepsWithEnv(t *testing.T, f *tinvesttest.Fake, overrides map[string]st
 		"TINVEST_TOKEN_TRADE":      "trade",
 		"TRADING_ENABLED":          "true",
 		"ALLOWED_TRADE_ACCOUNT_ID": "acc-exp",
-		"INSTRUMENT_WHITELIST":     "uid-sber",
+		"INSTRUMENT_WHITELIST":     "uid-sber,uid-ofz",
 		"KILL_SWITCH_FILE":         filepath.Join(dir, "ks"),
 		"MAX_ORDER_RUB":            "10000",
 		"MAX_POSITION_SHARE":       "0.9",
@@ -62,23 +66,30 @@ func tradeDepsWithEnv(t *testing.T, f *tinvesttest.Fake, overrides map[string]st
 		func(context.Context) ([]instruments.Instrument, error) {
 			return []instruments.Instrument{
 				{UID: "uid-sber", Ticker: "SBER", Name: "Сбербанк", Lot: 10, Currency: "rub", Type: "share"},
+				{UID: "uid-ofz", Ticker: "SU26238", Name: "ОФЗ", Lot: 1, Currency: "rub", Type: "bond"},
 			}, nil
 		})
 	h := &Handlers{Cfg: cfg, CL: tinvest.NewClients(conn), Cache: cache,
 		Risk: risk.NewEngine(cfg, counters, audit)}
-	return h, cfg
+	return h, cfg, counters
 }
 
-func tradeDeps(t *testing.T, f *tinvesttest.Fake) (*Handlers, *config.Config) {
+func tradeDeps(t *testing.T, f *tinvesttest.Fake) (*Handlers, *config.Config, *risk.CounterStore) {
 	t.Helper()
 	return tradeDepsWithEnv(t, f, nil)
 }
 
+// today — та же схема даты (UTC, "2006-01-02"), что и risk.Engine.today();
+// нужна тестам, которые интроспектируют CounterStore напрямую.
+func today() string { return time.Now().UTC().Format("2006-01-02") }
+
 // tradeFake — общий каркас фейка брокера для торговых тестов: портфель на
 // 100000 ₽, позиция 200 шт. (20 лотов) SBER, 50000 ₽ свободных рублей.
 // PostOrderFunc по умолчанию эхом возвращает переданный OrderId
-// (idempotency_key) как биржевой order_id и статус NEW — тесты, которым
-// нужно смоделировать отказ брокера, подменяют f.PostOrderFunc сами.
+// (idempotency_key) как биржевой order_id, статус NEW, LotsRequested из
+// запроса и заведомо непроверяемый (лотность фейку неизвестна) total_order_amount
+// — тесты, которым нужно смоделировать отказ брокера, подменяют
+// f.PostOrderFunc сами.
 func tradeFake(t *testing.T) *tinvesttest.Fake {
 	t.Helper()
 	f := &tinvesttest.Fake{
@@ -106,6 +117,11 @@ func tradeFake(t *testing.T) *tinvesttest.Fake {
 		return &investapi.PostOrderResponse{
 			OrderId:               r.GetOrderId(),
 			ExecutionReportStatus: investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_NEW,
+			LotsRequested:         r.GetQuantity(),
+			LotsExecuted:          0, // NEW ещё ничего не исполнила
+			// Округление лотности фейку не важно — тест проверяет только
+			// проброс поля через MoneyToFloat, а не финансовую точность.
+			TotalOrderAmount: money("rub", float64(r.GetQuantity())*tinvest.QuotationToFloat(r.GetPrice())),
 		}, nil
 	}
 	return f
@@ -119,15 +135,55 @@ func buyIn(overrides ...func(*PostLimitOrderIn)) PostLimitOrderIn {
 	return in
 }
 
+// authCapture захватывает Bearer-токен последнего вызова, обёрнутого
+// captureAuth, не полагаясь на общий f.Auth() (который отражает только
+// САМЫЙ ПОСЛЕДНИЙ вызов фейка вообще) — нужен, чтобы отдельно проверить
+// токен именно на GetPortfolio/GetPositions (RO), пока PostOrder (TRADE)
+// вызывается позже в том же сценарии.
+type authCapture struct {
+	mu    sync.Mutex
+	value string
+}
+
+func (a *authCapture) capture(ctx context.Context) {
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if v := md.Get("authorization"); len(v) > 0 {
+			a.mu.Lock()
+			a.value = v[0]
+			a.mu.Unlock()
+		}
+	}
+}
+
+func (a *authCapture) get() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.value
+}
+
 func TestPostOrderHappyPath(t *testing.T) {
 	f := tradeFake(t)
+
 	var captured *investapi.PostOrderRequest
-	inner := f.PostOrderFunc
+	innerPostOrder := f.PostOrderFunc
 	f.PostOrderFunc = func(ctx context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
 		captured = r
-		return inner(ctx, r)
+		return innerPostOrder(ctx, r)
 	}
-	h, _ := tradeDeps(t, f)
+
+	portfolioAuth, positionsAuth := &authCapture{}, &authCapture{}
+	innerPortfolio := f.GetPortfolioFunc
+	f.GetPortfolioFunc = func(ctx context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+		portfolioAuth.capture(ctx)
+		return innerPortfolio(ctx, r)
+	}
+	innerPositions := f.GetPositionsFunc
+	f.GetPositionsFunc = func(ctx context.Context, r *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+		positionsAuth.capture(ctx)
+		return innerPositions(ctx, r)
+	}
+
+	h, _, _ := tradeDeps(t, f)
 
 	key := strings.Repeat("a", 36)
 	_, out, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.IdempotencyKey = key }))
@@ -153,6 +209,9 @@ func TestPostOrderHappyPath(t *testing.T) {
 	if got := tinvest.QuotationToFloat(captured.GetPrice()); got != 250 {
 		t.Errorf("price roundtrip: got %v, want 250", got)
 	}
+	if captured.GetPriceType() != investapi.PriceType_PRICE_TYPE_CURRENCY {
+		t.Errorf("price type: got %v, want PRICE_TYPE_CURRENCY (else broker may read price as points/%% of nominal)", captured.GetPriceType())
+	}
 
 	if out.OrderID != key || out.IdempotencyKey != key {
 		t.Errorf("out ids: %+v", out)
@@ -160,14 +219,30 @@ func TestPostOrderHappyPath(t *testing.T) {
 	if out.Status != "EXECUTION_REPORT_STATUS_NEW" {
 		t.Errorf("status: %q", out.Status)
 	}
+	if out.LotsRequested != 2 {
+		t.Errorf("lots_requested: got %d, want 2", out.LotsRequested)
+	}
+	if out.LotsExecuted != 0 {
+		t.Errorf("lots_executed: got %d, want 0 (status is NEW)", out.LotsExecuted)
+	}
+	if out.TotalOrderAmountRUB != 500 { // fake echoes Quantity(2) * Price(250)
+		t.Errorf("total_order_amount_rub: got %v, want 500", out.TotalOrderAmountRUB)
+	}
+
+	if portfolioAuth.get() != "Bearer ro" {
+		t.Errorf("get_portfolio must use the RO token, got %q", portfolioAuth.get())
+	}
+	if positionsAuth.get() != "Bearer ro" {
+		t.Errorf("get_positions must use the RO token, got %q", positionsAuth.get())
+	}
 	if f.Auth() != "Bearer trade" {
-		t.Errorf("auth of last call: %q", f.Auth())
+		t.Errorf("auth of last call (PostOrder) must be the TRADE token, got %q", f.Auth())
 	}
 }
 
 func TestPostOrderGeneratesKey(t *testing.T) {
 	f := tradeFake(t)
-	h, _ := tradeDeps(t, f)
+	h, _, _ := tradeDeps(t, f)
 
 	_, out, err := h.PostLimitOrder(context.Background(), nil, buyIn())
 	if err != nil {
@@ -178,9 +253,23 @@ func TestPostOrderGeneratesKey(t *testing.T) {
 	}
 }
 
+func TestPostOrderIdempotencyKeyTooLong(t *testing.T) {
+	f := tradeFake(t)
+	h, _, _ := tradeDeps(t, f)
+
+	key := strings.Repeat("k", 37) // ровно на 1 символ больше допустимых 36
+	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.IdempotencyKey = key }))
+	if !errors.Is(err, risk.ErrInvalidOrder) {
+		t.Fatalf("want ErrInvalidOrder for a 37-char key, got %v", err)
+	}
+	if f.CallCount("PostOrder") != 0 {
+		t.Errorf("too-long key must be rejected before reaching PostOrder, got %d calls", f.CallCount("PostOrder"))
+	}
+}
+
 func TestPostOrderWrongAccountNoAPICall(t *testing.T) {
 	f := tradeFake(t)
-	h, _ := tradeDeps(t, f)
+	h, _, _ := tradeDeps(t, f)
 
 	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.AccountID = "acc-main" }))
 	if !errors.Is(err, risk.ErrAccountForbidden) {
@@ -193,7 +282,7 @@ func TestPostOrderWrongAccountNoAPICall(t *testing.T) {
 
 func TestPostOrderRiskRejectNoAPICall(t *testing.T) {
 	f := tradeFake(t)
-	h, _ := tradeDeps(t, f)
+	h, _, _ := tradeDeps(t, f)
 
 	// 10 лотов * 10 шт/лот * 250 ₽ = 25000 ₽ > MAX_ORDER_RUB (10000 ₽).
 	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.Lots = 10 }))
@@ -207,7 +296,7 @@ func TestPostOrderRiskRejectNoAPICall(t *testing.T) {
 
 func TestKillSwitchBlocksTrade(t *testing.T) {
 	f := tradeFake(t)
-	h, cfg := tradeDeps(t, f)
+	h, cfg, _ := tradeDeps(t, f)
 	if err := os.WriteFile(cfg.KillSwitchFile, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -218,6 +307,254 @@ func TestKillSwitchBlocksTrade(t *testing.T) {
 	}
 	if f.CallCount("PostOrder") != 0 {
 		t.Errorf("kill switch must block before PostOrder, got %d calls", f.CallCount("PostOrder"))
+	}
+}
+
+// CRITICAL 1 — без явного PriceType брокер трактует цену облигации как
+// PRICE_TYPE_POINT (пункты, т.е. % номинала), а не как рубли, которые
+// посчитал риск-движок: та же лимитная цена значила бы на бирже совсем
+// другую сумму. PostOrderRequest обязан нести PRICE_TYPE_CURRENCY, а
+// риск-лимиты обязаны применяться к рублёвой цене независимо от типа
+// инструмента.
+func TestPostOrderBondCurrencyPriceType(t *testing.T) {
+	t.Run("within limit uses PRICE_TYPE_CURRENCY", func(t *testing.T) {
+		f := tradeFake(t)
+		var captured *investapi.PostOrderRequest
+		inner := f.PostOrderFunc
+		f.PostOrderFunc = func(ctx context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
+			captured = r
+			return inner(ctx, r)
+		}
+		h, _, _ := tradeDeps(t, f)
+
+		// 9 лотов (лотность ОФЗ = 1) * 1000 ₽ = 9000 ₽ ≤ MAX_ORDER_RUB (10000 ₽).
+		_, _, err := h.PostLimitOrder(context.Background(), nil, PostLimitOrderIn{
+			AccountID: "acc-exp", InstrumentID: "uid-ofz", Lots: 9, Price: 1000, Direction: "buy",
+		})
+		if err != nil {
+			t.Fatalf("bond buy within limits must pass: %v", err)
+		}
+		if captured == nil {
+			t.Fatal("PostOrder was not called")
+		}
+		if captured.GetPriceType() != investapi.PriceType_PRICE_TYPE_CURRENCY {
+			t.Errorf("bond order must set PRICE_TYPE_CURRENCY (else broker reads price as points/%% of nominal), got %v", captured.GetPriceType())
+		}
+	})
+
+	t.Run("still enforces MAX_ORDER_RUB in rubles", func(t *testing.T) {
+		f := tradeFake(t)
+		h, _, _ := tradeDeps(t, f)
+
+		// 11 лотов * 1000 ₽ = 11000 ₽ > MAX_ORDER_RUB (10000 ₽) — риск-движок
+		// обязан считать сумму в рублях независимо от PriceType на проводе.
+		_, _, err := h.PostLimitOrder(context.Background(), nil, PostLimitOrderIn{
+			AccountID: "acc-exp", InstrumentID: "uid-ofz", Lots: 11, Price: 1000, Direction: "buy",
+		})
+		if !errors.Is(err, risk.ErrOrderTooBig) {
+			t.Fatalf("want ErrOrderTooBig (11 * 1 * 1000 = 11000 > 10000), got %v", err)
+		}
+		if f.CallCount("PostOrder") != 0 {
+			t.Errorf("risk-rejected bond order must not reach PostOrder, got %d calls", f.CallCount("PostOrder"))
+		}
+	})
+}
+
+// CRITICAL 2 — два параллельных post_limit_order не должны читать один и
+// тот же снапшот позиций: продажа всей позиции (20 лотов из 20 доступных)
+// запущенная дважды одновременно обязана дать РОВНО один успех и один
+// ErrShortForbidden, а не два успеха (реальный двойной шорт у брокера).
+// GetPositionsFunc здесь ЗАВИСИМ от состояния (Balance 200 до PostOrder,
+// 0 — после), чтобы сделать гонку наблюдаемой: если бы обе горутины читали
+// снапшот ДО того, как первая заявка дошла до брокера, обе увидели бы
+// Balance=200 и обе прошли бы проверку шорта.
+func TestPostOrderSerializedAcrossConcurrentSells(t *testing.T) {
+	f := tradeFake(t)
+
+	var mu sync.Mutex
+	posted := false
+	f.GetPositionsFunc = func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+		mu.Lock()
+		bal := int64(200)
+		if posted {
+			bal = 0
+		}
+		mu.Unlock()
+		return &investapi.PositionsResponse{
+			Money:      []*investapi.MoneyValue{money("rub", 50000)},
+			Securities: []*investapi.PositionsSecurities{{InstrumentUid: "uid-sber", Balance: bal}},
+		}, nil
+	}
+	f.PostOrderFunc = func(_ context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
+		time.Sleep(30 * time.Millisecond) // имитация сетевой задержки брокера
+		mu.Lock()
+		posted = true
+		mu.Unlock()
+		return &investapi.PostOrderResponse{
+			OrderId:               r.GetOrderId(),
+			ExecutionReportStatus: investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_NEW,
+		}, nil
+	}
+	h, _, _ := tradeDeps(t, f)
+
+	// 20 лотов * 10 шт/лот * 40 ₽ = 8000 ₽ ≤ MAX_ORDER_RUB — сумма не мешает
+	// продать все 20 доступных лотов позиции.
+	sellAll := func() (in PostLimitOrderIn) {
+		return PostLimitOrderIn{AccountID: "acc-exp", InstrumentID: "uid-sber", Lots: 20, Price: 40, Direction: "sell"}
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _, err := h.PostLimitOrder(context.Background(), nil, sellAll())
+			errs[i] = err
+		}(i)
+	}
+	wg.Wait()
+
+	var successes, shortRejects int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			successes++
+		case errors.Is(err, risk.ErrShortForbidden):
+			shortRejects++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if successes != 1 || shortRejects != 1 {
+		t.Fatalf("want exactly 1 success and 1 ErrShortForbidden, got %d successes, %d short-rejects (errs=%v)", successes, shortRejects, errs)
+	}
+	if f.CallCount("PostOrder") != 1 {
+		t.Errorf("want exactly 1 PostOrder call (the second must be rejected before reaching the broker), got %d", f.CallCount("PostOrder"))
+	}
+}
+
+// IMPORTANT 3 — свободные деньги обязаны учитывать Blocked (сумму,
+// заблокированную под уже выставленные заявки/расчёты), а не только
+// валовый остаток Money.
+func TestPostOrderFreeRUBSubtractsBlocked(t *testing.T) {
+	f := tradeFake(t)
+	f.GetPortfolioFunc = func(_ context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+		return &investapi.PortfolioResponse{TotalAmountPortfolio: money("rub", 1000000)}, nil
+	}
+	f.GetPositionsFunc = func(_ context.Context, r *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+		return &investapi.PositionsResponse{
+			Money:   []*investapi.MoneyValue{money("rub", 50000)},
+			Blocked: []*investapi.MoneyValue{money("rub", 20000)},
+		}, nil
+	}
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDER_RUB": "100000"})
+
+	// 16 лотов * 10 шт/лот * 250 ₽ = 40000 ₽ > FreeRUB (50000 - 20000 = 30000 ₽).
+	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.Lots = 16 }))
+	if !errors.Is(err, risk.ErrInsufficientCash) {
+		t.Fatalf("want ErrInsufficientCash (free = money - blocked = 30000 < 40000), got %v", err)
+	}
+}
+
+// IMPORTANT 4 — повтор с тем же idempotency_key безопасен от дублирования
+// РЕАЛЬНОЙ заявки (брокер отклонит дубль AlreadyExists, бронь освободится),
+// но КАЖДАЯ попытка расходует свой дневной слот — это осознанный
+// fail-closed компромисс, а не баг: сервер не может дёшево отличить
+// "намеренный ретрай" от "новая заявка" без обращения к брокеру.
+func TestPostOrderSameKeyRetryBurnsSlotButReleasesOnDuplicateRejection(t *testing.T) {
+	f := tradeFake(t)
+	calls := 0
+	succeed := f.PostOrderFunc
+	f.PostOrderFunc = func(ctx context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
+		calls++
+		if calls == 1 {
+			return succeed(ctx, r)
+		}
+		return nil, status.Error(codes.AlreadyExists, "duplicate order_id")
+	}
+	h, _, counters := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "2"})
+
+	key := strings.Repeat("b", 36)
+	_, out1, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.IdempotencyKey = key }))
+	if err != nil {
+		t.Fatalf("first call must pass: %v", err)
+	}
+	if out1.IdempotencyKey != key {
+		t.Fatalf("out1: %+v", out1)
+	}
+
+	_, _, err = h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.IdempotencyKey = key }))
+	if err == nil {
+		t.Fatal("expected AlreadyExists rejection on retry with the same key")
+	}
+
+	orders, _ := counters.Get(today())
+	if orders != 1 {
+		t.Errorf("want exactly 1 reserved order after the duplicate-rejected retry released its slot, got %d", orders)
+	}
+	if f.CallCount("PostOrder") != 2 {
+		t.Errorf("want 2 PostOrder calls (both attempts reached the broker), got %d", f.CallCount("PostOrder"))
+	}
+}
+
+// IMPORTANT 5 + original ambiguous-keeps-reservation coverage — an ambiguous
+// PostOrder failure must NOT be returned as a Go error (the SDK drops the
+// structured Out on error — see toolForErr in the go-sdk), but as
+// (CallToolResult{IsError:true}, Out{...}, nil), so the idempotency_key
+// reaches the caller in machine-readable form. The reservation must stay
+// held (a second attempt hits ErrTooManyOrders as a real Go error, since
+// that's a risk-engine rejection, not a broker-call outcome).
+func TestPostOrderAmbiguousKeepsReservation(t *testing.T) {
+	f := tradeFake(t)
+	f.PostOrderFunc = func(context.Context, *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
+		return nil, status.Error(codes.Unavailable, "broker unreachable")
+	}
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
+
+	key := strings.Repeat("c", 36)
+	result, out, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.IdempotencyKey = key }))
+	if err != nil {
+		t.Fatalf("ambiguous failure must NOT be a Go error (the SDK would drop the structured Out on error), got: %v", err)
+	}
+	if result == nil || !result.IsError {
+		t.Fatalf("want a CallToolResult with IsError=true, got %+v", result)
+	}
+	if out.IdempotencyKey != key {
+		t.Errorf("out must carry the idempotency key for a safe retry, got %+v", out)
+	}
+	if out.Status != "UNKNOWN" {
+		t.Errorf("status: got %q, want UNKNOWN", out.Status)
+	}
+	if !strings.Contains(out.Message, "idempotency_key") {
+		t.Errorf("message should mention idempotency_key, got %q", out.Message)
+	}
+
+	_, _, err = h.PostLimitOrder(context.Background(), nil, buyIn())
+	if !errors.Is(err, risk.ErrTooManyOrders) {
+		t.Fatalf("want ErrTooManyOrders (reservation must have been kept), got %v", err)
+	}
+	if f.CallCount("PostOrder") != 1 {
+		t.Errorf("second call must be rejected by risk before reaching PostOrder again, got %d calls", f.CallCount("PostOrder"))
+	}
+}
+
+// Invalid direction is rejected before risk reserves anything, so with
+// MAX_ORDERS_PER_DAY=1 a subsequent valid order must still pass.
+func TestPostOrderInvalidDirectionBeforeReserve(t *testing.T) {
+	f := tradeFake(t)
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
+
+	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.Direction = "hold" }))
+	if !errors.Is(err, risk.ErrInvalidOrder) {
+		t.Fatalf("want ErrInvalidOrder, got %v", err)
+	}
+	if f.CallCount("PostOrder") != 0 {
+		t.Errorf("invalid direction must never reach PostOrder, got %d calls", f.CallCount("PostOrder"))
+	}
+
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err != nil {
+		t.Fatalf("valid order must pass — nothing was reserved by the invalid attempt: %v", err)
 	}
 }
 
@@ -235,7 +572,7 @@ func TestPostOrderDefinitiveRejectionReleases(t *testing.T) {
 		}
 		return succeed(ctx, r)
 	}
-	h, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
 
 	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err == nil {
 		t.Fatal("expected definitive rejection error")
@@ -253,50 +590,141 @@ func TestPostOrderDefinitiveRejectionReleases(t *testing.T) {
 	}
 }
 
-// Неоднозначный отказ (таймаут/недоступность) НЕ освобождает бронь: заявка
-// могла в реальности дойти до брокера. С MAX_ORDERS_PER_DAY=1 вторая заявка
-// обязана упереться в ErrTooManyOrders, а не пройти риск-проверку заново.
-func TestPostOrderAmbiguousKeepsReservation(t *testing.T) {
+// IMPORTANT 7 — ResourceExhausted (429) on PostOrder means the gateway
+// rejected the call before the broker's matching engine ever saw it (and
+// PostOrder is deliberately excluded from transport-level retries — see
+// internal/tinvest/client.go — so this is guaranteed to be the only
+// attempt): treat it as definitive, same as TestPostOrderDefinitiveRejectionReleases.
+func TestPostOrderResourceExhaustedReleases(t *testing.T) {
 	f := tradeFake(t)
-	f.PostOrderFunc = func(context.Context, *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
-		return nil, status.Error(codes.Unavailable, "broker unreachable")
+	calls := 0
+	succeed := f.PostOrderFunc
+	f.PostOrderFunc = func(ctx context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
+		calls++
+		if calls == 1 {
+			return nil, status.Error(codes.ResourceExhausted, "rate limited at gateway")
+		}
+		return succeed(ctx, r)
 	}
-	h, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
 
-	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn())
-	if err == nil {
-		t.Fatal("expected ambiguous-failure error")
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err == nil {
+		t.Fatal("expected a ResourceExhausted rejection error")
 	}
-	if !strings.Contains(err.Error(), "idempotency") {
-		t.Errorf("error must mention the idempotency key is safe to retry with, got: %v", err)
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err != nil {
+		t.Fatalf("second order must pass (slot released), got %v", err)
 	}
-
-	_, _, err = h.PostLimitOrder(context.Background(), nil, buyIn())
-	if !errors.Is(err, risk.ErrTooManyOrders) {
-		t.Fatalf("want ErrTooManyOrders (reservation must have been kept), got %v", err)
-	}
-	if f.CallCount("PostOrder") != 1 {
-		t.Errorf("second call must be rejected by risk before reaching PostOrder again, got %d calls", f.CallCount("PostOrder"))
+	if f.CallCount("PostOrder") != 2 {
+		t.Errorf("want 2 PostOrder calls, got %d", f.CallCount("PostOrder"))
 	}
 }
 
-// Невалидное направление отклоняется ДО обращения к риск-движку: ничего не
-// резервируется, поэтому со свободным единственным слотом следующая,
-// валидная, заявка обязана пройти.
-func TestPostOrderInvalidDirectionBeforeReserve(t *testing.T) {
+func TestIsDefinitiveRejection(t *testing.T) {
+	definitive := []codes.Code{
+		codes.InvalidArgument, codes.FailedPrecondition, codes.PermissionDenied,
+		codes.NotFound, codes.AlreadyExists, codes.OutOfRange, codes.Unauthenticated,
+		codes.ResourceExhausted, codes.Unimplemented,
+	}
+	for _, c := range definitive {
+		if !isDefinitiveRejection(status.Error(c, "x")) {
+			t.Errorf("%v: want definitive (release the reservation)", c)
+		}
+	}
+
+	ambiguous := []codes.Code{codes.DeadlineExceeded, codes.Canceled, codes.Unavailable, codes.Unknown, codes.Internal}
+	for _, c := range ambiguous {
+		if isDefinitiveRejection(status.Error(c, "x")) {
+			t.Errorf("%v: want ambiguous (keep the reservation)", c)
+		}
+	}
+
+	if isDefinitiveRejection(errors.New("plain non-grpc error")) {
+		t.Error("a non-grpc error must be treated as ambiguous: status.Code returns codes.Unknown for it")
+	}
+}
+
+// IMPORTANT 6 — PostOrder can return (resp, nil) with the broker having
+// nonetheless rejected the order at the business level (ExecutionReportStatus
+// REJECTED): that must NOT be treated as success — the reservation must be
+// released and the caller must see an error, exactly like an RPC-level
+// definitive rejection.
+func TestPostOrderRejectedStatusReleasesReservation(t *testing.T) {
 	f := tradeFake(t)
-	h, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
-
-	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.Direction = "hold" }))
-	if !errors.Is(err, risk.ErrInvalidOrder) {
-		t.Fatalf("want ErrInvalidOrder, got %v", err)
+	calls := 0
+	succeed := f.PostOrderFunc
+	f.PostOrderFunc = func(ctx context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
+		calls++
+		if calls == 1 {
+			return &investapi.PostOrderResponse{
+				OrderId:               r.GetOrderId(),
+				ExecutionReportStatus: investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_REJECTED,
+				Message:               "not enough liquidity",
+			}, nil
+		}
+		return succeed(ctx, r)
 	}
-	if f.CallCount("PostOrder") != 0 {
-		t.Errorf("invalid direction must never reach PostOrder, got %d calls", f.CallCount("PostOrder"))
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
+
+	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn())
+	if err == nil {
+		t.Fatal("expected an error for a broker-rejected execution status")
+	}
+	if !strings.Contains(err.Error(), "not enough liquidity") {
+		t.Errorf("error should surface the broker's message, got: %v", err)
 	}
 
+	_, out2, err2 := h.PostLimitOrder(context.Background(), nil, buyIn())
+	if err2 != nil {
+		t.Fatalf("second order must pass (slot released after a rejected status): %v", err2)
+	}
+	if out2.Status != "EXECUTION_REPORT_STATUS_NEW" {
+		t.Errorf("second order status: %+v", out2)
+	}
+	if f.CallCount("PostOrder") != 2 {
+		t.Errorf("want 2 PostOrder calls, got %d", f.CallCount("PostOrder"))
+	}
+}
+
+// MINOR — TotalAmountPortfolio unset (zero value) must fall back to the sum
+// of the 7 per-class totals, not silently leave TotalRUB at 0 (which would
+// fail-closed the position-share check for every buy).
+func TestPostOrderSnapshotTotalFallsBackToClassSum(t *testing.T) {
+	f := tradeFake(t)
+	f.GetPortfolioFunc = func(_ context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+		return &investapi.PortfolioResponse{
+			// TotalAmountPortfolio нарочно не задан (нулевой) — TotalRUB обязан
+			// посчитаться как сумма по классам: 6000 + 4000 = 10000.
+			TotalAmountShares:     money("rub", 6000),
+			TotalAmountCurrencies: money("rub", 4000),
+		}, nil
+	}
+	h, _, _ := tradeDeps(t, f)
+
+	// buy 2 * 10 * 250 = 5000 ₽; если TotalRUB корректно упал на fallback
+	// 10000, доля = 0.5 ≤ MAX_POSITION_SHARE (0.9) — заявка проходит. Если бы
+	// fallback был сломан (TotalRUB остался 0), buy отказал бы fail-closed
+	// с ErrPositionShare ("portfolio total unknown").
 	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err != nil {
-		t.Fatalf("valid order must pass — nothing was reserved by the invalid attempt: %v", err)
+		t.Fatalf("want pass via the 7-class fallback total, got %v", err)
+	}
+}
+
+// MINOR — an instrument entirely absent from GetPositions().Securities
+// (never held, or the fake omits it) must be treated as zero available
+// lots, not as "unknown → allow": any sell must be forbidden as a short.
+func TestPostOrderSellMissingFromSecuritiesForbidden(t *testing.T) {
+	f := tradeFake(t)
+	f.GetPositionsFunc = func(_ context.Context, r *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+		return &investapi.PositionsResponse{
+			Money: []*investapi.MoneyValue{money("rub", 50000)},
+			// Securities нарочно пустой — uid-sber отсутствует, PositionLots[uid] == 0.
+		}, nil
+	}
+	h, _, _ := tradeDeps(t, f)
+
+	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.Direction = "sell"; in.Lots = 1 }))
+	if !errors.Is(err, risk.ErrShortForbidden) {
+		t.Fatalf("want ErrShortForbidden for an instrument missing from Securities, got %v", err)
 	}
 }
 
@@ -323,7 +751,7 @@ func TestCancelGetOrdersGuard(t *testing.T) {
 			InitialSecurityPrice: money("rub", 250),
 		}, nil
 	}
-	h, _ := tradeDeps(t, f)
+	h, _, _ := tradeDeps(t, f)
 
 	// Guard: чужой account_id — отказ до любого вызова API.
 	if _, _, err := h.CancelOrder(context.Background(), nil, CancelOrderIn{AccountID: "acc-main", OrderID: "x"}); !errors.Is(err, risk.ErrAccountForbidden) {

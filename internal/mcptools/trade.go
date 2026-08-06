@@ -3,6 +3,8 @@ package mcptools
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +16,25 @@ import (
 	"github.com/VadimOnix/invest-daddy/internal/risk"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 )
+
+// tradeMu сериализует ВЕСЬ путь "снапшот → риск-проверка → отправка
+// брокеру → фиксация/откат" для post_limit_order и cancel_order.
+//
+// MCP-клиент диспетчеризирует tools/call асинхронно: без сериализации два
+// параллельных post_limit_order на пересекающийся инструмент читают ОДИН и
+// тот же снапшот позиций ДО того, как любой из них дошёл до брокера, и оба
+// независимо проходят проверку шорта/кэша по уже устаревшим на момент
+// реального исполнения данным — это реальный двойной шорт или двойная
+// трата денег у брокера, а не просто гонка за дневным лимитом:
+// CounterStore.Reserve (см. risk.Engine.CheckOrder) атомарно защищает
+// ТОЛЬКО дневные счётчики, а не консистентность самого снапшота позиций
+// между чтением и отправкой заявки.
+//
+// Пакетная переменная, а не поле Handlers: на процесс приходится ровно один
+// торговый счёт/подключение к брокеру (ALLOWED_TRADE_ACCOUNT_ID — единственный
+// разрешённый), поэтому сериализация на уровне пакета корректна и не
+// создаёт ложных пересечений между гипотетически независимыми Handlers.
+var tradeMu sync.Mutex
 
 func (h *Handlers) tradeCtx(ctx context.Context) context.Context {
 	return tinvest.WithToken(ctx, h.Cfg.TradeToken())
@@ -32,21 +53,32 @@ func (h *Handlers) guardAccount(accountID string) error {
 	return nil
 }
 
-// isDefinitiveRejection отличает ОКОНЧАТЕЛЬНЫЙ отказ брокера (заявка точно
-// не создана — бронь дневных лимитов можно и нужно освободить) от
+// isDefinitiveRejection отличает ОКОНЧАТЕЛЬНЫЙ отказ брокера/шлюза (заявка
+// точно не создана — бронь дневных лимитов можно и нужно освободить) от
 // неоднозначного исхода (таймаут/недоступность/внутренняя ошибка — заявка
 // могла в действительности дойти до брокера, и бронь обязана остаться:
 // повторная отправка с тем же idempotency_key при недо-освобождённой броне
 // безопаснее повторного расходования лимита на заявку, которая уже была
 // выставлена один раз).
 //
-// status.Code возвращает codes.Unknown для НЕ-gRPC ошибок (в том числе для
-// nil, что здесь недостижимо, т.к. вызывается только при err != nil) — это
-// тоже неоднозначный случай и корректно попадает в default (бронь остаётся).
+// ResourceExhausted и Unimplemented трактуются как окончательные СПЕЦИФИЧНО
+// для PostOrder: 429 (ResourceExhausted) означает отказ на шлюзе ДО того,
+// как заявка дошла до торгового движка (сам PostOrder намеренно исключён
+// из ретраев на транспортном уровне — см. retryInterceptor в
+// internal/tinvest/client.go, — так что здесь это гарантированно первая и
+// единственная попытка), а Unimplemented — метод/фича недоступны, заявка
+// в принципе не могла быть обработана.
+//
+// status.Code(err) для err == nil вернул бы codes.OK, но сюда всегда
+// приходит НЕ-nil ошибка (вызывается только из ветки err != nil). Для
+// ошибок, не реализующих интерфейс gRPC-статуса (в том числе для любой не-
+// gRPC ошибки), status.Code возвращает codes.Unknown — это тоже
+// неоднозначный случай и корректно попадает в default (бронь остаётся).
 func isDefinitiveRejection(err error) bool {
 	switch status.Code(err) {
 	case codes.InvalidArgument, codes.FailedPrecondition, codes.PermissionDenied,
-		codes.NotFound, codes.AlreadyExists, codes.OutOfRange, codes.Unauthenticated:
+		codes.NotFound, codes.AlreadyExists, codes.OutOfRange, codes.Unauthenticated,
+		codes.ResourceExhausted, codes.Unimplemented:
 		return true
 	}
 	return false
@@ -66,6 +98,12 @@ func directionEnum(direction string) investapi.OrderDirection {
 // брокера ЗА ВЫЧЕТОМ заблокированных под открытые sell-заявки), а НЕ из
 // Quantity в GetPortfolio — см. risk.Snapshot.PositionLots о том, почему
 // использование Quantity открыло бы обход запрета шортов.
+//
+// FreeRUB = деньги за вычетом Blocked (тоже валютных, заблокированных под
+// открытые заявки/расчёты): gross-vs-net остаток API не документирует явно
+// — вычитаем блокировку консервативно (fail closed в сторону "денег
+// меньше, чем кажется"), точная семантика поля подтверждается в песочнице
+// на этапе 0.
 func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Snapshot, error) {
 	snap := risk.Snapshot{PositionValueRUB: map[string]float64{}, PositionLots: map[string]int64{}}
 
@@ -99,10 +137,20 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 	if err != nil {
 		return risk.Snapshot{}, fmt.Errorf("get positions: %w", err)
 	}
+	var blockedRUB float64
 	for _, m := range pos.GetMoney() {
-		if m.GetCurrency() == "rub" {
+		if strings.EqualFold(m.GetCurrency(), "rub") {
 			snap.FreeRUB += tinvest.MoneyToFloat(m)
 		}
+	}
+	for _, m := range pos.GetBlocked() {
+		if strings.EqualFold(m.GetCurrency(), "rub") {
+			blockedRUB += tinvest.MoneyToFloat(m)
+		}
+	}
+	snap.FreeRUB -= blockedRUB
+	if snap.FreeRUB < 0 {
+		snap.FreeRUB = 0
 	}
 	for _, s := range pos.GetSecurities() {
 		inst, ok := h.Cache.Resolve(s.GetInstrumentUid())
@@ -120,14 +168,17 @@ type PostLimitOrderIn struct {
 	Lots           int64   `json:"lots" jsonschema:"количество ЛОТОВ (не штук!)"`
 	Price          float64 `json:"price" jsonschema:"лимитная цена за 1 инструмент, ₽"`
 	Direction      string  `json:"direction" jsonschema:"buy или sell"`
-	IdempotencyKey string  `json:"idempotency_key,omitempty" jsonschema:"ключ идемпотентности (до 36 символов); если не задан — будет сгенерирован. При повторной попытке того же намерения (например, после таймаута) передайте тот же ключ, что вернул предыдущий вызов"`
+	IdempotencyKey string  `json:"idempotency_key,omitempty" jsonschema:"ключ идемпотентности (до 36 символов); если не задан — будет сгенерирован. При повторной попытке того же намерения (например, после таймаута) передайте тот же ключ, что вернул предыдущий вызов — это защищает от дублирования заявки, но НЕ бесплатно: каждая попытка (включая ретраи) расходует отдельный дневной слот MAX_ORDERS_PER_DAY"`
 }
 
 type PostLimitOrderOut struct {
-	OrderID        string `json:"order_id"`
-	IdempotencyKey string `json:"idempotency_key"`
-	Status         string `json:"status"`
-	Message        string `json:"message,omitempty"`
+	OrderID             string  `json:"order_id"`
+	IdempotencyKey      string  `json:"idempotency_key"`
+	Status              string  `json:"status"`
+	Message             string  `json:"message,omitempty"`
+	LotsRequested       int64   `json:"lots_requested"`
+	LotsExecuted        int64   `json:"lots_executed"`
+	TotalOrderAmountRUB float64 `json:"total_order_amount_rub"`
 }
 
 // PostLimitOrder — самый чувствительный путь всего сервера: единственный,
@@ -139,14 +190,13 @@ type PostLimitOrderOut struct {
 //     обращения к риск-движку: ошибка валидации после CheckOrder сожгла бы
 //     дневной лимит на заявку, которая никогда не будет отправлена;
 //  3. резолв инструмента через кэш;
-//  4. снапшот счёта (RO-токен);
-//  5. риск-движок — атомарно проверяет лимиты и резервирует дневные счётчики;
-//  6. аудит запроса ДО отправки брокеру — без следа в аудите торговли не
-//     будет: бронь освобождается, а вызов отклоняется;
-//  7. отправка брокеру (TRADE-токен);
-//  8. на ошибке брокера — аудит (best effort) и решение release/keep брони
-//     по типу ошибки; на успехе — аудит ответа и фиксация брони как
-//     потраченной.
+//  4. под tradeMu (см. её doc-комментарий): снапшот счёта (RO-токен) →
+//     риск-движок (атомарно проверяет лимиты и резервирует дневные
+//     счётчики) → аудит запроса ДО отправки брокеру — без следа в аудите
+//     торговли не будет: бронь освобождается, а вызов отклоняется → отправка
+//     брокеру (TRADE-токен) → на ошибке/отказе брокера — аудит (best effort)
+//     и решение release/keep брони по типу исхода; на успехе — аудит ответа
+//     и фиксация брони как потраченной.
 func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, in PostLimitOrderIn) (*mcp.CallToolResult, PostLimitOrderOut, error) {
 	if err := h.guardAccount(in.AccountID); err != nil {
 		return nil, PostLimitOrderOut{}, err
@@ -171,6 +221,10 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: instrument %q not found", risk.ErrInvalidOrder, in.InstrumentID)
 	}
 
+	// Сериализация снапшота и отправки заявки — см. doc-комментарий tradeMu.
+	tradeMu.Lock()
+	defer tradeMu.Unlock()
+
 	snap, err := h.buildSnapshot(ctx, in.AccountID)
 	if err != nil {
 		return nil, PostLimitOrderOut{}, fmt.Errorf("build snapshot: %w", err)
@@ -193,6 +247,14 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		Direction:    directionEnum(in.Direction),
 		OrderType:    investapi.OrderType_ORDER_TYPE_LIMIT,
 		OrderId:      key,
+		// PRICE_TYPE_CURRENCY — цена ВСЕГДА в валюте расчётов (рублях), как её
+		// и посчитал риск-движок. Без явного PriceType брокер для облигаций и
+		// фьючерсов по умолчанию трактует price как PRICE_TYPE_POINT (пункты —
+		// для облигаций это % номинала): та же лимитная цена интерпретировалась
+		// бы на бирже НА ПОРЯДОК иначе, чем проверил риск-движок (например,
+		// 1000 ₽ превратились бы в лимит 1000% номинала). Для акций/валют это
+		// поле не имеет альтернативного смысла, так что ставим его безусловно.
+		PriceType: investapi.PriceType_PRICE_TYPE_CURRENCY,
 	}
 
 	// Аудит запроса ДО отправки брокеру: без следа в аудите — не торгуем.
@@ -213,19 +275,53 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		})
 		if isDefinitiveRejection(err) {
 			_ = res.Release()
-		} // иначе (неоднозначный исход) бронь сознательно остаётся занятой
+			return nil, PostLimitOrderOut{}, fmt.Errorf(
+				"post order failed (idempotency_key=%s is safe to retry with the same key): %w", key, err)
+		}
+		// Неоднозначный исход (таймаут/недоступность/внутренняя ошибка
+		// брокера): заявка могла реально дойти до брокера, поэтому бронь
+		// СОЗНАТЕЛЬНО остаётся занятой. idempotency_key обязан дойти до
+		// вызывающей стороны в СТРУКТУРИРОВАННОМ виде (а не только текстом
+		// внутри error): если бы здесь была возвращена ошибка Go, SDK
+		// (toolForErr в mcp-go-sdk) целиком отбрасывает Out и подставляет
+		// пустой CallToolResult с текстом ошибки — ключ, безопасный для
+		// повтора, стал бы недоступен вызывающей модели программно. Поэтому
+		// результат помечается как ошибка через IsError, а не через err.
+		return &mcp.CallToolResult{IsError: true}, PostLimitOrderOut{
+			IdempotencyKey: key,
+			Status:         "UNKNOWN",
+			Message: fmt.Sprintf(
+				"post order failed with an ambiguous error (broker may have received it); safe to retry with the same idempotency_key=%s: %v",
+				key, err),
+		}, nil
+	}
+
+	// Брокер ответил без транспортной/gRPC ошибки, но статус заявки —
+	// окончательный отказ (например, отклонена биржей/риск-контролем
+	// брокера): это НЕ успех, хотя err == nil. Без этой проверки счётчики
+	// зафиксировали бы место под заявку, которой по факту нет, а аудит
+	// молча записал бы её как выставленную.
+	if resp.GetExecutionReportStatus() == investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_REJECTED {
+		_ = h.Risk.Audit().Log("order_error", map[string]any{
+			"idempotency_key": key, "account_id": in.AccountID, "instrument_id": inst.UID,
+			"status": resp.GetExecutionReportStatus().String(), "message": resp.GetMessage(),
+		})
+		_ = res.Release()
 		return nil, PostLimitOrderOut{}, fmt.Errorf(
-			"post order failed (idempotency_key=%s is safe to retry with the same key): %w", key, err)
+			"broker rejected the order (idempotency_key=%s): %s", key, resp.GetMessage())
 	}
 
 	_ = h.Risk.Audit().Log("order_response", resp) // best effort: заявка уже выставлена, откатывать нечего
 	h.Risk.AuditPosted(intent, res.Sum)
 
 	return nil, PostLimitOrderOut{
-		OrderID:        resp.GetOrderId(),
-		IdempotencyKey: key,
-		Status:         resp.GetExecutionReportStatus().String(),
-		Message:        resp.GetMessage(),
+		OrderID:             resp.GetOrderId(),
+		IdempotencyKey:      key,
+		Status:              resp.GetExecutionReportStatus().String(),
+		Message:             resp.GetMessage(),
+		LotsRequested:       resp.GetLotsRequested(),
+		LotsExecuted:        resp.GetLotsExecuted(),
+		TotalOrderAmountRUB: tinvest.MoneyToFloat(resp.GetTotalOrderAmount()),
 	}, nil
 }
 
@@ -242,6 +338,13 @@ func (h *Handlers) CancelOrder(ctx context.Context, _ *mcp.CallToolRequest, in C
 	if err := h.guardAccount(in.AccountID); err != nil {
 		return nil, CancelOrderOut{}, err
 	}
+
+	// Сериализовано с post_limit_order: отмена мутирует заблокированные
+	// брокером лоты/деньги, от которых зависит снапшот параллельной заявки
+	// (см. doc-комментарий tradeMu).
+	tradeMu.Lock()
+	defer tradeMu.Unlock()
+
 	// Fail-closed: тот же принцип, что и для order_post — без следа в
 	// аудите отмену не выполняем.
 	if logErr := h.Risk.Audit().Log("order_cancel", in); logErr != nil {
@@ -249,8 +352,16 @@ func (h *Handlers) CancelOrder(ctx context.Context, _ *mcp.CallToolRequest, in C
 	}
 	resp, err := h.CL.Orders.CancelOrder(h.tradeCtx(ctx), &investapi.CancelOrderRequest{AccountId: in.AccountID, OrderId: in.OrderID})
 	if err != nil {
+		// Итог отмены — тоже best effort в аудите: у нас уже есть
+		// предварительная запись order_cancel, эта — дополнительная,
+		// её потеря не должна маскировать настоящую ошибку CancelOrder.
+		_ = h.Risk.Audit().Log("order_cancel_error", map[string]any{
+			"account_id": in.AccountID, "order_id": in.OrderID, "error": err.Error(),
+		})
 		return nil, CancelOrderOut{}, err
 	}
+	_ = h.Risk.Audit().Log("order_cancel_response", resp)
+
 	out := CancelOrderOut{}
 	if t := resp.GetTime(); t != nil {
 		out.CancelledAt = t.AsTime().Format(time.RFC3339)
@@ -333,9 +444,11 @@ func RegisterTrade(s *mcp.Server, h *Handlers) {
 	mcp.AddTool(s, &mcp.Tool{Name: "post_limit_order",
 		Description: "Выставить ЛИМИТНУЮ заявку. lots — количество ЛОТОВ (не штук). " +
 			"Риск-лимиты (сумма заявки, дневные лимиты числа заявок и оборота, доля позиции в портфеле, запрет шортов) " +
-			"проверяются на сервере и не могут быть обойдены моделью. idempotency_key возвращается в ответе; " +
-			"при повторной попытке того же намерения (например, после таймаута или сетевой ошибки) " +
-			"переиспользуйте тот же ключ, чтобы не задвоить заявку."}, h.PostLimitOrder)
+			"проверяются на сервере и не могут быть обойдены моделью. idempotency_key возвращается в ответе — " +
+			"в том числе когда результат помечен как ошибка при неоднозначном исходе (таймаут/недоступность брокера): " +
+			"в этом случае повторный вызов с тем же ключом безопасен от дублирования заявки. Важно: сам повтор " +
+			"(включая намеренный ретрай с тем же ключом) расходует ОТДЕЛЬНЫЙ дневной лимит числа заявок — " +
+			"сервер не восстанавливает лимит за уже подтверждённые попытки."}, h.PostLimitOrder)
 	mcp.AddTool(s, &mcp.Tool{Name: "cancel_order",
 		Description: "Отменить активную заявку по счёту и её идентификатору."}, h.CancelOrder)
 	mcp.AddTool(s, &mcp.Tool{Name: "get_orders",
