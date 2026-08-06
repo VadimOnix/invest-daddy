@@ -70,7 +70,8 @@ type GetPortfolioOut struct {
 }
 
 func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in GetPortfolioIn) (*mcp.CallToolResult, GetPortfolioOut, error) {
-	resp, err := h.CL.Operations.GetPortfolio(h.roCtx(ctx), &investapi.PortfolioRequest{AccountId: in.AccountID})
+	req := &investapi.PortfolioRequest{AccountId: in.AccountID, Currency: investapi.PortfolioRequest_RUB.Enum()}
+	resp, err := h.CL.Operations.GetPortfolio(h.roCtx(ctx), req)
 	if err != nil {
 		return nil, GetPortfolioOut{}, err
 	}
@@ -82,9 +83,16 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 		"futures": resp.GetTotalAmountFutures(), "options": resp.GetTotalAmountOptions(),
 		"sp": resp.GetTotalAmountSp(),
 	}
-	out := GetPortfolioOut{AccountID: in.AccountID, Aggregates: map[string]AggregateOut{}}
-	for _, m := range classes {
-		out.TotalRUB += tinvest.MoneyToFloat(m)
+	out := GetPortfolioOut{AccountID: in.AccountID, Aggregates: map[string]AggregateOut{}, Positions: []PositionOut{}}
+
+	// total_amount_portfolio — авторитетное значение из API; сумма по классам —
+	// запасной вариант на случай, если поле не заполнено (нулевое значение).
+	if v := tinvest.MoneyToFloat(resp.GetTotalAmountPortfolio()); v != 0 {
+		out.TotalRUB = v
+	} else {
+		for _, m := range classes {
+			out.TotalRUB += tinvest.MoneyToFloat(m)
+		}
 	}
 	for name, m := range classes {
 		v := tinvest.MoneyToFloat(m)
@@ -100,10 +108,14 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 	for _, p := range resp.GetPositions() {
 		qty := tinvest.QuotationToFloat(p.GetQuantity())
 		cur := tinvest.MoneyToFloat(p.GetCurrentPrice())
+		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd()) // nil-safe: 0 для не-облигаций
 		pos := PositionOut{
 			UID: p.GetInstrumentUid(), Type: p.GetInstrumentType(),
 			Quantity: qty, AvgPrice: tinvest.MoneyToFloat(p.GetAveragePositionPrice()),
-			CurrentPrice: cur, ValueRUB: qty * cur,
+			CurrentPrice: cur,
+			// НКД включён в стоимость облигаций; точный масштаб (за облигацию
+			// или за лот) подтверждается на этапе 0 в песочнице.
+			ValueRUB: qty*cur + qty*nkd,
 		}
 		if inst, ok := h.Cache.Resolve(p.GetInstrumentUid()); ok {
 			pos.Ticker, pos.Name = inst.Ticker, inst.Name

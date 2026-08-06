@@ -13,6 +13,8 @@ import (
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest/tinvesttest"
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func testDeps(t *testing.T, f *tinvesttest.Fake) *Handlers {
@@ -75,16 +77,27 @@ func TestGetPortfolio(t *testing.T) {
 				t.Errorf("account: %s", r.GetAccountId())
 			}
 			return &investapi.PortfolioResponse{
+				TotalAmountPortfolio:  money("rub", 100000),
 				TotalAmountShares:     money("rub", 75000),
 				TotalAmountBonds:      money("rub", 20000),
 				TotalAmountCurrencies: money("rub", 5000),
-				Positions: []*investapi.PortfolioPosition{{
-					InstrumentUid:        "uid-sber",
-					InstrumentType:       "share",
-					Quantity:             tinvest.FloatToQuotation(300),
-					AveragePositionPrice: money("rub", 240),
-					CurrentPrice:         money("rub", 250),
-				}},
+				Positions: []*investapi.PortfolioPosition{
+					{
+						InstrumentUid:        "uid-sber",
+						InstrumentType:       "share",
+						Quantity:             tinvest.FloatToQuotation(300),
+						AveragePositionPrice: money("rub", 240),
+						CurrentPrice:         money("rub", 250),
+					},
+					{
+						InstrumentUid:        "uid-ofz",
+						InstrumentType:       "bond",
+						Quantity:             tinvest.FloatToQuotation(10),
+						AveragePositionPrice: money("rub", 950),
+						CurrentPrice:         money("rub", 985),
+						CurrentNkd:           money("rub", 15),
+					},
+				},
 			}, nil
 		},
 	}
@@ -100,8 +113,15 @@ func TestGetPortfolio(t *testing.T) {
 	if p.Ticker != "SBER" || p.Name != "Сбербанк" || p.ValueRUB != 75000 || p.Quantity != 300 {
 		t.Errorf("position: %+v", p)
 	}
+	if p.Type != "share" {
+		t.Errorf("position type: %+v", p)
+	}
 	if p.AvgPrice != 240 || p.CurrentPrice != 250 || math.Abs(p.Share-0.75) > 1e-9 {
 		t.Errorf("position prices/share: %+v", p)
+	}
+	bond := out.Positions[1]
+	if bond.Ticker != "SU26238" || bond.Name != "ОФЗ 26238" || bond.ValueRUB != 10000 {
+		t.Errorf("bond position (with NKD): %+v", bond)
 	}
 	var sum float64
 	for _, a := range out.Aggregates {
@@ -112,5 +132,75 @@ func TestGetPortfolio(t *testing.T) {
 	}
 	if f.Auth() != "Bearer ro" {
 		t.Errorf("auth: %q", f.Auth())
+	}
+}
+
+func TestGetPortfolioAPIError(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetPortfolioFunc: func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+			return nil, status.Error(codes.Unavailable, "boom")
+		},
+	}
+	h := testDeps(t, f)
+	_, _, err := h.GetPortfolio(context.Background(), nil, GetPortfolioIn{AccountID: "acc-1"})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+}
+
+func TestGetPortfolioUnknownInstrument(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetPortfolioFunc: func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+			return &investapi.PortfolioResponse{
+				TotalAmountShares: money("rub", 1000),
+				Positions: []*investapi.PortfolioPosition{{
+					InstrumentUid:        "uid-unknown",
+					InstrumentType:       "share",
+					Quantity:             tinvest.FloatToQuotation(5),
+					AveragePositionPrice: money("rub", 100),
+					CurrentPrice:         money("rub", 200),
+				}},
+			}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetPortfolio(context.Background(), nil, GetPortfolioIn{AccountID: "acc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Positions) != 1 {
+		t.Fatalf("positions: %+v", out.Positions)
+	}
+	p := out.Positions[0]
+	if p.Ticker != "" || p.Name != "" {
+		t.Errorf("expected empty ticker/name for unknown instrument: %+v", p)
+	}
+	if p.ValueRUB != 1000 {
+		t.Errorf("value: %+v", p)
+	}
+}
+
+func TestGetPortfolioEmpty(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetPortfolioFunc: func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+			return &investapi.PortfolioResponse{}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetPortfolio(context.Background(), nil, GetPortfolioIn{AccountID: "acc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.TotalRUB != 0 {
+		t.Errorf("total: %v", out.TotalRUB)
+	}
+	if len(out.Aggregates) != 0 {
+		t.Errorf("aggregates: %+v", out.Aggregates)
+	}
+	if out.Positions == nil {
+		t.Error("expected non-nil empty Positions slice")
+	}
+	if len(out.Positions) != 0 {
+		t.Errorf("positions: %+v", out.Positions)
 	}
 }
