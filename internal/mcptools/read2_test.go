@@ -2,6 +2,8 @@ package mcptools
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,6 +57,30 @@ func TestGetLastPrices(t *testing.T) {
 	if len(out.Prices) != 1 || out.Prices[0].Price != 255.5 || out.Prices[0].Ticker != "SBER" {
 		t.Errorf("prices: %+v", out.Prices)
 	}
+	if out.Prices[0].Type != "share" {
+		t.Errorf("type: %+v", out.Prices[0])
+	}
+}
+
+// Облигации в MarketData.GetLastPrices возвращаются в процентах номинала, а
+// не в рублях: Type должен явно сигнализировать об этом потребителю (иначе
+// LLM может по ошибке подставить цену в post_limit_order как рублёвую).
+func TestGetLastPricesBondType(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetLastPricesFunc: func(_ context.Context, r *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error) {
+			return &investapi.GetLastPricesResponse{LastPrices: []*investapi.LastPrice{{
+				InstrumentUid: "uid-ofz", Price: tinvest.FloatToQuotation(101.2),
+			}}}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetLastPrices(context.Background(), nil, GetLastPricesIn{InstrumentIDs: []string{"uid-ofz"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Prices) != 1 || out.Prices[0].Type != "bond" {
+		t.Errorf("prices: %+v", out.Prices)
+	}
 }
 
 func TestGetOperationsPagination(t *testing.T) {
@@ -104,6 +130,65 @@ func TestGetOperationsBadDates(t *testing.T) {
 	}
 }
 
+// Дата без времени в `to` — конец периода включительно: без сдвига последний
+// день диапазона отрезался бы (0:00 того же дня трактовалось бы как конец
+// периода, а не его начало).
+func TestGetOperationsToDateOnlyBoundary(t *testing.T) {
+	want := time.Date(2026, 8, 7, 0, 0, 0, 0, time.UTC)
+	f := &tinvesttest.Fake{
+		GetOpsByCursorFunc: func(_ context.Context, r *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error) {
+			if !r.GetTo().AsTime().Equal(want) {
+				t.Errorf("to: got %v, want %v (date-only `to` must include the whole day)", r.GetTo().AsTime(), want)
+			}
+			return &investapi.GetOperationsByCursorResponse{}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, _, err := h.GetOperations(context.Background(), nil, GetOperationsIn{
+		AccountID: "acc-1", From: "2026-08-01", To: "2026-08-06",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGetOperationsToRFC3339NotShifted(t *testing.T) {
+	want := time.Date(2026, 8, 6, 15, 30, 0, 0, time.UTC)
+	f := &tinvesttest.Fake{
+		GetOpsByCursorFunc: func(_ context.Context, r *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error) {
+			if !r.GetTo().AsTime().Equal(want) {
+				t.Errorf("to: got %v, want %v (explicit RFC3339 must pass through unshifted)", r.GetTo().AsTime(), want)
+			}
+			return &investapi.GetOperationsByCursorResponse{}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, _, err := h.GetOperations(context.Background(), nil, GetOperationsIn{
+		AccountID: "acc-1", From: "2026-08-01", To: want.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGetOperationsLimitClamp(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetOpsByCursorFunc: func(_ context.Context, r *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error) {
+			if r.GetLimit() != 1000 {
+				t.Errorf("clamped limit: %d", r.GetLimit())
+			}
+			return &investapi.GetOperationsByCursorResponse{}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, _, err := h.GetOperations(context.Background(), nil, GetOperationsIn{
+		AccountID: "acc-1", From: "2026-08-01", To: "2026-08-06", Limit: 5000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGetBondDetails(t *testing.T) {
 	mat := time.Date(2041, 5, 15, 0, 0, 0, 0, time.UTC)
 	f := &tinvesttest.Fake{
@@ -141,5 +226,55 @@ func TestGetBondDetails(t *testing.T) {
 	}
 	if len(out.Coupons) != 1 || out.Coupons[0].PayOneBondRUB != 35.4 || out.Coupons[0].Date != "2026-11-18" || out.Coupons[0].Number != 31 {
 		t.Errorf("coupons: %+v", out.Coupons)
+	}
+}
+
+// "От сегодня" — контракт включительный: купон, уже выплаченный сегодня
+// (в прошлом относительно текущего момента, но не относительно суток), всё
+// равно должен попасть в окно запроса. From поэтому — начало текущих суток
+// UTC, а не time.Now().
+func TestGetBondDetailsCouponsFromStartOfToday(t *testing.T) {
+	mat := time.Now().UTC().AddDate(5, 0, 0)
+	f := &tinvesttest.Fake{
+		BondByFunc: func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
+			return &investapi.BondResponse{Instrument: &investapi.Bond{
+				Uid: "uid-ofz", Ticker: "SU26238", Name: "ОФЗ 26238",
+				MaturityDate: timestamppb.New(mat),
+			}}, nil
+		},
+		GetBondCouponsFunc: func(_ context.Context, r *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error) {
+			from := r.GetFrom().AsTime()
+			now := time.Now().UTC()
+			if from.Hour() != 0 || from.Minute() != 0 || from.Second() != 0 || from.Nanosecond() != 0 {
+				t.Errorf("from not start of day: %v", from)
+			}
+			if from.Year() != now.Year() || from.Month() != now.Month() || from.Day() != now.Day() {
+				t.Errorf("from not today (UTC): got %v, now %v", from, now)
+			}
+			return &investapi.GetBondCouponsResponse{}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, _, err := h.GetBondDetails(context.Background(), nil, GetBondDetailsIn{InstrumentID: "uid-ofz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGetBondDetailsCouponsError(t *testing.T) {
+	f := &tinvesttest.Fake{
+		BondByFunc: func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
+			return &investapi.BondResponse{Instrument: &investapi.Bond{
+				Uid: "uid-ofz", Ticker: "SU26238", MaturityDate: timestamppb.New(time.Now().AddDate(1, 0, 0)),
+			}}, nil
+		},
+		GetBondCouponsFunc: func(context.Context, *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error) {
+			return nil, errors.New("boom")
+		},
+	}
+	h := testDeps(t, f)
+	_, _, err := h.GetBondDetails(context.Background(), nil, GetBondDetailsIn{InstrumentID: "uid-ofz"})
+	if err == nil || !strings.Contains(err.Error(), "get bond coupons") {
+		t.Errorf("want wrapped error containing %q, got %v", "get bond coupons", err)
 	}
 }

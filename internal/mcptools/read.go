@@ -133,7 +133,7 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 }
 
 type GetPositionsIn struct {
-	AccountID string `json:"account_id"`
+	AccountID string `json:"account_id" jsonschema:"идентификатор счёта из list_accounts"`
 }
 
 type SecurityPositionOut struct {
@@ -177,6 +177,7 @@ type LastPriceOut struct {
 	UID    string  `json:"uid"`
 	Ticker string  `json:"ticker,omitempty"`
 	Price  float64 `json:"price"`
+	Type   string  `json:"type,omitempty" jsonschema:"тип инструмента; для bond цена — в процентах номинала, НЕ в рублях"`
 }
 
 type GetLastPricesOut struct {
@@ -193,7 +194,7 @@ func (h *Handlers) GetLastPrices(ctx context.Context, _ *mcp.CallToolRequest, in
 	for _, p := range resp.GetLastPrices() {
 		lp := LastPriceOut{UID: p.GetInstrumentUid(), Price: tinvest.QuotationToFloat(p.GetPrice())}
 		if inst, ok := h.Cache.Resolve(p.GetInstrumentUid()); ok {
-			lp.Ticker = inst.Ticker
+			lp.Ticker, lp.Type = inst.Ticker, inst.Type
 		}
 		out.Prices = append(out.Prices, lp)
 	}
@@ -201,11 +202,11 @@ func (h *Handlers) GetLastPrices(ctx context.Context, _ *mcp.CallToolRequest, in
 }
 
 type GetOperationsIn struct {
-	AccountID string `json:"account_id"`
+	AccountID string `json:"account_id" jsonschema:"идентификатор счёта из list_accounts"`
 	From      string `json:"from" jsonschema:"начало периода, YYYY-MM-DD или RFC3339"`
-	To        string `json:"to" jsonschema:"конец периода, YYYY-MM-DD или RFC3339"`
+	To        string `json:"to" jsonschema:"конец периода, YYYY-MM-DD или RFC3339; при дате без времени включает весь день"`
 	Cursor    string `json:"cursor,omitempty" jsonschema:"курсор из предыдущего ответа"`
-	Limit     int32  `json:"limit,omitempty" jsonschema:"размер страницы, по умолчанию 100"`
+	Limit     int32  `json:"limit,omitempty" jsonschema:"размер страницы, по умолчанию 100, максимум 1000"`
 }
 
 type OperationOut struct {
@@ -221,14 +222,24 @@ type GetOperationsOut struct {
 	NextCursor string         `json:"next_cursor,omitempty"`
 }
 
+const dateOnlyLayout = "2006-01-02"
+
 func parseDate(s string) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
 		return t, nil
 	}
-	if t, err := time.Parse("2006-01-02", s); err == nil {
+	if t, err := time.Parse(dateOnlyLayout, s); err == nil {
 		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("invalid date %q: want YYYY-MM-DD or RFC3339", s)
+}
+
+// isDateOnly сообщает, что s распознаётся форматом YYYY-MM-DD, а не RFC3339
+// с явным временем. Используется, чтобы сдвинуть конец периода `to` на
+// начало следующих суток и не отрезать последний день диапазона.
+func isDateOnly(s string) bool {
+	_, err := time.Parse(dateOnlyLayout, s)
+	return err == nil
 }
 
 func (h *Handlers) GetOperations(ctx context.Context, _ *mcp.CallToolRequest, in GetOperationsIn) (*mcp.CallToolResult, GetOperationsOut, error) {
@@ -240,9 +251,17 @@ func (h *Handlers) GetOperations(ctx context.Context, _ *mcp.CallToolRequest, in
 	if err != nil {
 		return nil, GetOperationsOut{}, fmt.Errorf("to: %w", err)
 	}
+	if isDateOnly(in.To) {
+		// Дата без времени — конец периода включительно: "2026-08-06" должно
+		// охватывать весь день, а не обрываться в его начале (00:00:00).
+		to = to.Add(24 * time.Hour)
+	}
 	limit := in.Limit
-	if limit <= 0 {
+	switch {
+	case limit <= 0:
 		limit = 100
+	case limit > 1000:
+		limit = 1000
 	}
 	// Cursor/Limit — *string/*int32 в протобафе (proto3 optional): значение
 	// оборачивается через proto.String/proto.Int32, а не присваивается напрямую.
@@ -309,13 +328,17 @@ func (h *Handlers) GetBondDetails(ctx context.Context, _ *mcp.CallToolRequest, i
 		Amortization:   b.GetAmortizationFlag(), FloatingCoupon: b.GetFloatingCouponFlag(),
 		Coupons: []CouponOut{},
 	}
+	// "От сегодня" — включительно: купон, уже выплаченный сегодня, должен
+	// остаться в списке, поэтому From — начало текущих суток UTC, а не
+	// текущий момент (time.Now()) внутри дня.
+	today := time.Now().UTC().Truncate(24 * time.Hour)
 	coupons, err := h.CL.Instruments.GetBondCoupons(rctx, &investapi.GetBondCouponsRequest{
 		InstrumentId: in.InstrumentID,
-		From:         timestamppb.New(time.Now()),
+		From:         timestamppb.New(today),
 		To:           b.GetMaturityDate(),
 	})
 	if err != nil {
-		return nil, GetBondDetailsOut{}, err
+		return nil, GetBondDetailsOut{}, fmt.Errorf("get bond coupons: %w", err)
 	}
 	for _, c := range coupons.GetEvents() {
 		out.Coupons = append(out.Coupons, CouponOut{
@@ -335,7 +358,8 @@ func RegisterRead(s *mcp.Server, h *Handlers) {
 	mcp.AddTool(s, &mcp.Tool{Name: "get_positions",
 		Description: "Остатки по счёту: свободные деньги по валютам и бумаги (balance/blocked, в штуках)."}, h.GetPositions)
 	mcp.AddTool(s, &mcp.Tool{Name: "get_last_prices",
-		Description: "Последние цены по списку uid инструментов. Для облигаций цена MarketData — в процентах номинала."}, h.GetLastPrices)
+		Description: "Последние цены по списку uid инструментов. Для облигаций цена — в процентах номинала, " +
+			"НЕ подставлять её в post_limit_order напрямую."}, h.GetLastPrices)
 	mcp.AddTool(s, &mcp.Tool{Name: "get_operations",
 		Description: "Операции по счёту за период с курсорной пагинацией (has_next/next_cursor)."}, h.GetOperations)
 	mcp.AddTool(s, &mcp.Tool{Name: "get_bond_details",
