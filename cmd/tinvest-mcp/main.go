@@ -48,15 +48,31 @@ func main() {
 		Risk:  risk.NewEngine(cfg, counters, audit),
 	}
 
+	// Прогрев кэша инструментов в фоне: первый реальный запрос модели не должен
+	// платить за 4 последовательных сетевых вызова (Shares/Bonds/Etfs/Currencies).
+	// Ensure сам координирует конкуренцию с этим прогревом (см. internal/instruments) —
+	// параллельный вызов из обработчика не запустит fetch повторно.
+	go func() { _ = h.Cache.Ensure(context.Background()) }()
+
 	httpSrv := &http.Server{Addr: cfg.ListenAddr, Handler: server.Handler(cfg, h)}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// shutdownDone закрывается только ПОСЛЕ того, как httpSrv.Shutdown реально
+	// раздренировал in-flight запросы. Без join на нём main() мог бы вернуться
+	// сразу, как только ListenAndServe отпускает listener (что происходит в тот
+	// момент, когда Shutdown его закрывает, а не когда он закончил ждать активные
+	// соединения) — это оборвало бы обработчики на середине, вплоть до
+	// PostLimitOrder между отправкой брокеру и записью ответа в аудит.
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		httpSrv.Shutdown(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
 	}()
 
 	log.Printf("tinvest-mcp %s listening on %s (sandbox=%v, trading=%v)",
@@ -64,4 +80,5 @@ func main() {
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	<-shutdownDone
 }

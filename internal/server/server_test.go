@@ -48,13 +48,20 @@ func testHandler(t *testing.T) http.Handler {
 
 const initBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
 
-func post(t *testing.T, url, auth string) *http.Response {
+// postWithHost — как post, но позволяет подменить Host-заголовок исходящего
+// запроса: имитирует запрос, пришедший через туннель (Cloudflare Tunnel) с
+// публичным именем, при этом TCP-соединение всё равно идёт на loopback-адрес
+// httptest-сервера.
+func postWithHost(t *testing.T, url, auth, host string) *http.Response {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(initBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
+	}
+	if host != "" {
+		req.Host = host
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -63,16 +70,24 @@ func post(t *testing.T, url, auth string) *http.Response {
 	return resp
 }
 
+func post(t *testing.T, url, auth string) *http.Response {
+	t.Helper()
+	return postWithHost(t, url, auth, "")
+}
+
 func TestAuthRequired(t *testing.T) {
 	ts := httptest.NewServer(testHandler(t))
 	defer ts.Close()
 
 	for _, auth := range []string{"", "Bearer wrong", "Basic abc", "Bearer " + secret + "x"} {
 		resp := post(t, ts.URL+"/mcp", auth)
-		resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Errorf("auth %q: status %d, want 401", auth, resp.StatusCode)
 		}
+		if got := resp.Header.Get("WWW-Authenticate"); got != "Bearer" {
+			t.Errorf("auth %q: WWW-Authenticate = %q, want %q", auth, got, "Bearer")
+		}
+		resp.Body.Close()
 	}
 }
 
@@ -98,5 +113,23 @@ func TestNonMCPPathNotFound(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("root path: %d, want 404", resp.StatusCode)
+	}
+}
+
+// TestInitializeWithTunneledHost — регрессия на встроенную в SDK защиту от
+// DNS rebinding: сервер слушает только 127.0.0.1 (loopback), а реальный
+// трафик приходит через туннель (Cloudflare Tunnel) с публичным
+// Host-заголовком. Без DisableLocalhostProtection в StreamableHTTPOptions
+// SDK видит loopback-адрес TCP-соединения вместе с не-loopback Host и
+// отвечает 403 даже на полностью легитимный, аутентифицированный запрос.
+func TestInitializeWithTunneledHost(t *testing.T) {
+	ts := httptest.NewServer(testHandler(t))
+	defer ts.Close()
+
+	resp := postWithHost(t, ts.URL+"/mcp", "Bearer "+secret, "mcp.example.com")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status: %d, body: %s", resp.StatusCode, body)
 	}
 }
