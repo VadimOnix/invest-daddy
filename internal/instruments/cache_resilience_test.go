@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -169,5 +170,62 @@ func TestEnsureConcurrentSingleFetch(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Errorf("fetch calls: %d, want 1", got)
+	}
+}
+
+// TestEnsureFetchPanicRecovers покрывает баг: паника внутри FetchFunc не
+// должна разворачивать горутину Ensure мимо relock'а. Без safeFetch
+// fetchInFlight остался бы true навсегда — конкурентные/последующие Ensure
+// либо зависли бы в cond.Wait() (холодный кэш), либо молча никогда не
+// обновлялись бы (тёплый). Каждый вызов Ensure идёт под 2-секундным
+// таймаутом через буферизованный канал, чтобы тест падал быстро и чисто, а
+// не зависал, если фикс сломан — горутина не может утечь, т.к. её отправка
+// в errCh (cap=1) никогда не блокируется, независимо от того, дождался ли
+// её читатель.
+func TestEnsureFetchPanicRecovers(t *testing.T) {
+	calls := 0
+	c := New(filepath.Join(t.TempDir(), "instruments.json"), 24*time.Hour,
+		func(context.Context) ([]Instrument, error) {
+			calls++
+			if calls == 1 {
+				panic("boom")
+			}
+			return fixed(), nil
+		})
+	c.failureCooldown = time.Millisecond // не ждать реальные 30s cooldown
+
+	ensureWithTimeout := func() (err error, done bool) {
+		errCh := make(chan error, 1)
+		go func() { errCh <- c.Ensure(context.Background()) }()
+		select {
+		case err := <-errCh:
+			return err, true
+		case <-time.After(2 * time.Second):
+			return nil, false
+		}
+	}
+
+	err, done := ensureWithTimeout()
+	if !done {
+		t.Fatal("first Ensure hung after fetch panic (fetchInFlight never cleared / cond never broadcast)")
+	}
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Errorf("want error containing %q, got %v", "panic", err)
+	}
+
+	time.Sleep(2 * time.Millisecond) // переждать cooldown
+
+	err, done = ensureWithTimeout()
+	if !done {
+		t.Fatal("second Ensure hung: fetchInFlight was not cleared after the panic")
+	}
+	if err != nil {
+		t.Fatalf("second Ensure (post-cooldown refetch): %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("fetch calls: %d, want 2 (fetchInFlight must be cleared after panic, allowing refetch)", calls)
+	}
+	if _, ok := c.Resolve("SBER"); !ok {
+		t.Error("resolve after recovered panic + successful refetch failed")
 	}
 }

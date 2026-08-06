@@ -33,18 +33,20 @@ type fileFormat struct {
 	Instruments []Instrument `json:"instruments"`
 }
 
-// fetchFailureCooldown — после неудачного fetch не запускаем новый сетевой
-// вызов минимум столько времени, чтобы недоступный API не долбился на
-// каждый Ensure.
-const fetchFailureCooldown = 30 * time.Second
+// defaultFailureCooldown — значение Cache.failureCooldown по умолчанию:
+// после неудачного fetch не запускаем новый сетевой вызов минимум столько
+// времени, чтобы недоступный API не долбился на каждый Ensure. Вынесено в
+// поле, а не const, чтобы тесты могли укоротить окно без реального sleep.
+const defaultFailureCooldown = 30 * time.Second
 
 type Cache struct {
 	mu   sync.Mutex
 	cond *sync.Cond // будит горутины, ждущие завершения fetchInFlight
 
-	path  string
-	ttl   time.Duration
-	fetch FetchFunc
+	path            string
+	ttl             time.Duration
+	fetch           FetchFunc
+	failureCooldown time.Duration
 
 	fetchedAt time.Time
 	loaded    bool // true, только если byUID/byTicker реально содержат данные
@@ -58,7 +60,7 @@ type Cache struct {
 }
 
 func New(path string, ttl time.Duration, fetch FetchFunc) *Cache {
-	c := &Cache{path: path, ttl: ttl, fetch: fetch}
+	c := &Cache{path: path, ttl: ttl, fetch: fetch, failureCooldown: defaultFailureCooldown}
 	c.cond = sync.NewCond(&c.mu)
 	return c
 }
@@ -70,9 +72,10 @@ func New(path string, ttl time.Duration, fetch FetchFunc) *Cache {
 // Resolve/Ensure не блокируются на время сетевого вызова. Пока fetch уже
 // летит, повторные Ensure либо немедленно отдают устаревшие данные (если
 // они уже есть), либо ждут результата текущего fetch (если данных ещё нет
-// вообще). После неудачного fetch действует cooldown (fetchFailureCooldown):
-// соседние Ensure не запускают новый сетевой вызов, а отдают старые данные
-// (если есть) или последнюю ошибку (если данных нет).
+// вообще). После неудачного fetch (включая панику внутри FetchFunc —
+// см. safeFetch) действует cooldown (failureCooldown): соседние Ensure не
+// запускают новый сетевой вызов, а отдают старые данные (если есть) или
+// последнюю ошибку (если данных нет).
 func (c *Cache) Ensure(ctx context.Context) error {
 	c.mu.Lock()
 	for {
@@ -87,7 +90,7 @@ func (c *Cache) Ensure(ctx context.Context) error {
 			continue
 		}
 
-		if !c.lastFailedAt.IsZero() && time.Since(c.lastFailedAt) < fetchFailureCooldown {
+		if !c.lastFailedAt.IsZero() && time.Since(c.lastFailedAt) < c.failureCooldown {
 			loaded, lastErr := c.loaded, c.lastErr
 			c.mu.Unlock()
 			if loaded {
@@ -108,7 +111,11 @@ func (c *Cache) Ensure(ctx context.Context) error {
 		c.fetchInFlight = true
 		c.mu.Unlock()
 
-		list, err := c.fetch(ctx)
+		// safeFetch гарантирует, что паника внутри FetchFunc не развернёт эту
+		// горутину мимо relock'а ниже: без неё fetchInFlight остался бы true
+		// навсегда, конкурентные Ensure зависли бы в cond.Wait() (холодный
+		// кэш) либо молча никогда не обновлялись бы (тёплый).
+		list, err := safeFetch(ctx, c.fetch)
 
 		c.mu.Lock()
 		c.fetchInFlight = false
@@ -127,14 +134,31 @@ func (c *Cache) Ensure(ctx context.Context) error {
 		c.index(list, time.Now())
 		c.lastErr = nil
 		c.lastFailedAt = time.Time{}
-		// Файл на диске — best-effort кэш: ошибка записи не должна валить
-		// Ensure, раз in-memory индекс уже актуален (следующий успешный
-		// fetch или следующий процесс перезапишет файл снова).
-		_ = c.saveFileLocked(list)
+		if len(list) > 0 {
+			// Файл на диске — best-effort кэш: ошибка записи не должна валить
+			// Ensure, раз in-memory индекс уже актуален (следующий успешный
+			// fetch или следующий процесс перезапишет файл снова). Пустой
+			// список index() и так не применяет — сохранять вырожденный
+			// {старый timestamp, []} незачем и вредно (затирает валидный файл).
+			_ = c.saveFileLocked(list)
+		}
 		c.cond.Broadcast()
 		c.mu.Unlock()
 		return nil
 	}
+}
+
+// safeFetch запускает fn, превращая панику внутри неё в обычную ошибку, а не
+// в разворачивание стека горутины Ensure. Это критично: паника, случившаяся
+// пока мьютекс отпущен (см. Ensure), иначе никогда не дала бы горутине
+// вернуться к relock/fetchInFlight=false/cond.Broadcast().
+func safeFetch(ctx context.Context, fn FetchFunc) (list []Instrument, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("instruments fetch panic: %v", r)
+		}
+	}()
+	return fn(ctx)
 }
 
 func (c *Cache) loadFileLocked() {
