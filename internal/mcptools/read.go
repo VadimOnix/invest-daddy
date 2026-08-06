@@ -2,9 +2,13 @@ package mcptools
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 )
@@ -128,10 +132,212 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 	return nil, out, nil
 }
 
+type GetPositionsIn struct {
+	AccountID string `json:"account_id"`
+}
+
+type SecurityPositionOut struct {
+	UID     string `json:"uid"`
+	Ticker  string `json:"ticker,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Balance int64  `json:"balance"`
+	Blocked int64  `json:"blocked"`
+}
+
+type GetPositionsOut struct {
+	Money      map[string]float64    `json:"money"` // валюта → свободный остаток
+	Securities []SecurityPositionOut `json:"securities"`
+}
+
+func (h *Handlers) GetPositions(ctx context.Context, _ *mcp.CallToolRequest, in GetPositionsIn) (*mcp.CallToolResult, GetPositionsOut, error) {
+	resp, err := h.CL.Operations.GetPositions(h.roCtx(ctx), &investapi.PositionsRequest{AccountId: in.AccountID})
+	if err != nil {
+		return nil, GetPositionsOut{}, err
+	}
+	_ = h.Cache.Ensure(ctx)
+	out := GetPositionsOut{Money: map[string]float64{}, Securities: []SecurityPositionOut{}}
+	for _, m := range resp.GetMoney() {
+		out.Money[m.GetCurrency()] += tinvest.MoneyToFloat(m)
+	}
+	for _, s := range resp.GetSecurities() {
+		sec := SecurityPositionOut{UID: s.GetInstrumentUid(), Balance: s.GetBalance(), Blocked: s.GetBlocked()}
+		if inst, ok := h.Cache.Resolve(s.GetInstrumentUid()); ok {
+			sec.Ticker, sec.Name = inst.Ticker, inst.Name
+		}
+		out.Securities = append(out.Securities, sec)
+	}
+	return nil, out, nil
+}
+
+type GetLastPricesIn struct {
+	InstrumentIDs []string `json:"instrument_ids" jsonschema:"список uid инструментов"`
+}
+
+type LastPriceOut struct {
+	UID    string  `json:"uid"`
+	Ticker string  `json:"ticker,omitempty"`
+	Price  float64 `json:"price"`
+}
+
+type GetLastPricesOut struct {
+	Prices []LastPriceOut `json:"prices"`
+}
+
+func (h *Handlers) GetLastPrices(ctx context.Context, _ *mcp.CallToolRequest, in GetLastPricesIn) (*mcp.CallToolResult, GetLastPricesOut, error) {
+	resp, err := h.CL.MarketData.GetLastPrices(h.roCtx(ctx), &investapi.GetLastPricesRequest{InstrumentId: in.InstrumentIDs})
+	if err != nil {
+		return nil, GetLastPricesOut{}, err
+	}
+	_ = h.Cache.Ensure(ctx)
+	out := GetLastPricesOut{Prices: []LastPriceOut{}}
+	for _, p := range resp.GetLastPrices() {
+		lp := LastPriceOut{UID: p.GetInstrumentUid(), Price: tinvest.QuotationToFloat(p.GetPrice())}
+		if inst, ok := h.Cache.Resolve(p.GetInstrumentUid()); ok {
+			lp.Ticker = inst.Ticker
+		}
+		out.Prices = append(out.Prices, lp)
+	}
+	return nil, out, nil
+}
+
+type GetOperationsIn struct {
+	AccountID string `json:"account_id"`
+	From      string `json:"from" jsonschema:"начало периода, YYYY-MM-DD или RFC3339"`
+	To        string `json:"to" jsonschema:"конец периода, YYYY-MM-DD или RFC3339"`
+	Cursor    string `json:"cursor,omitempty" jsonschema:"курсор из предыдущего ответа"`
+	Limit     int32  `json:"limit,omitempty" jsonschema:"размер страницы, по умолчанию 100"`
+}
+
+type OperationOut struct {
+	Cursor     string  `json:"cursor"`
+	Date       string  `json:"date"`
+	Type       string  `json:"type"`
+	PaymentRUB float64 `json:"payment_rub"`
+}
+
+type GetOperationsOut struct {
+	Operations []OperationOut `json:"operations"`
+	HasNext    bool           `json:"has_next"`
+	NextCursor string         `json:"next_cursor,omitempty"`
+}
+
+func parseDate(s string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("invalid date %q: want YYYY-MM-DD or RFC3339", s)
+}
+
+func (h *Handlers) GetOperations(ctx context.Context, _ *mcp.CallToolRequest, in GetOperationsIn) (*mcp.CallToolResult, GetOperationsOut, error) {
+	from, err := parseDate(in.From)
+	if err != nil {
+		return nil, GetOperationsOut{}, fmt.Errorf("from: %w", err)
+	}
+	to, err := parseDate(in.To)
+	if err != nil {
+		return nil, GetOperationsOut{}, fmt.Errorf("to: %w", err)
+	}
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	// Cursor/Limit — *string/*int32 в протобафе (proto3 optional): значение
+	// оборачивается через proto.String/proto.Int32, а не присваивается напрямую.
+	req := &investapi.GetOperationsByCursorRequest{
+		AccountId: in.AccountID,
+		From:      timestamppb.New(from),
+		To:        timestamppb.New(to),
+		Limit:     proto.Int32(limit),
+	}
+	if in.Cursor != "" {
+		req.Cursor = proto.String(in.Cursor)
+	}
+	resp, err := h.CL.Operations.GetOperationsByCursor(h.roCtx(ctx), req)
+	if err != nil {
+		return nil, GetOperationsOut{}, err
+	}
+	out := GetOperationsOut{Operations: []OperationOut{}, HasNext: resp.GetHasNext(), NextCursor: resp.GetNextCursor()}
+	for _, op := range resp.GetItems() {
+		out.Operations = append(out.Operations, OperationOut{
+			Cursor: op.GetCursor(), Date: op.GetDate().AsTime().Format(time.RFC3339),
+			Type: op.GetType().String(), PaymentRUB: tinvest.MoneyToFloat(op.GetPayment()),
+		})
+	}
+	return nil, out, nil
+}
+
+type GetBondDetailsIn struct {
+	InstrumentID string `json:"instrument_id" jsonschema:"uid облигации"`
+}
+
+type CouponOut struct {
+	Number        int64   `json:"number"`
+	Date          string  `json:"date"`
+	PayOneBondRUB float64 `json:"pay_one_bond_rub"`
+}
+
+type GetBondDetailsOut struct {
+	UID            string      `json:"uid"`
+	Ticker         string      `json:"ticker"`
+	Name           string      `json:"name"`
+	NominalRUB     float64     `json:"nominal_rub"`
+	AciRUB         float64     `json:"aci_rub"` // накопленный купонный доход
+	MaturityDate   string      `json:"maturity_date"`
+	CouponsPerYear int32       `json:"coupons_per_year"`
+	Amortization   bool        `json:"amortization"`
+	FloatingCoupon bool        `json:"floating_coupon"`
+	Coupons        []CouponOut `json:"coupons"` // от сегодня до погашения
+}
+
+func (h *Handlers) GetBondDetails(ctx context.Context, _ *mcp.CallToolRequest, in GetBondDetailsIn) (*mcp.CallToolResult, GetBondDetailsOut, error) {
+	rctx := h.roCtx(ctx)
+	resp, err := h.CL.Instruments.BondBy(rctx, &investapi.InstrumentRequest{
+		IdType: investapi.InstrumentIdType_INSTRUMENT_ID_TYPE_UID, Id: in.InstrumentID,
+	})
+	if err != nil {
+		return nil, GetBondDetailsOut{}, err
+	}
+	b := resp.GetInstrument()
+	out := GetBondDetailsOut{
+		UID: b.GetUid(), Ticker: b.GetTicker(), Name: b.GetName(),
+		NominalRUB: tinvest.MoneyToFloat(b.GetNominal()), AciRUB: tinvest.MoneyToFloat(b.GetAciValue()),
+		MaturityDate:   b.GetMaturityDate().AsTime().Format("2006-01-02"),
+		CouponsPerYear: b.GetCouponQuantityPerYear(),
+		Amortization:   b.GetAmortizationFlag(), FloatingCoupon: b.GetFloatingCouponFlag(),
+		Coupons: []CouponOut{},
+	}
+	coupons, err := h.CL.Instruments.GetBondCoupons(rctx, &investapi.GetBondCouponsRequest{
+		InstrumentId: in.InstrumentID,
+		From:         timestamppb.New(time.Now()),
+		To:           b.GetMaturityDate(),
+	})
+	if err != nil {
+		return nil, GetBondDetailsOut{}, err
+	}
+	for _, c := range coupons.GetEvents() {
+		out.Coupons = append(out.Coupons, CouponOut{
+			Number: c.GetCouponNumber(), Date: c.GetCouponDate().AsTime().Format("2006-01-02"),
+			PayOneBondRUB: tinvest.MoneyToFloat(c.GetPayOneBond()),
+		})
+	}
+	return nil, out, nil
+}
+
 // RegisterRead вешает read-инструменты на MCP-сервер (RO-токен).
 func RegisterRead(s *mcp.Server, h *Handlers) {
 	mcp.AddTool(s, &mcp.Tool{Name: "list_accounts",
 		Description: "Список счетов владельца токена: id, название, тип, статус, уровень доступа."}, h.ListAccounts)
 	mcp.AddTool(s, &mcp.Tool{Name: "get_portfolio",
 		Description: "Портфель по счёту: позиции с тикерами и названиями, стоимость, доли, агрегация по классам активов."}, h.GetPortfolio)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_positions",
+		Description: "Остатки по счёту: свободные деньги по валютам и бумаги (balance/blocked, в штуках)."}, h.GetPositions)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_last_prices",
+		Description: "Последние цены по списку uid инструментов. Для облигаций цена MarketData — в процентах номинала."}, h.GetLastPrices)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_operations",
+		Description: "Операции по счёту за период с курсорной пагинацией (has_next/next_cursor)."}, h.GetOperations)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_bond_details",
+		Description: "Паспорт облигации: номинал, НКД, погашение, амортизация, будущие купоны."}, h.GetBondDetails)
 }

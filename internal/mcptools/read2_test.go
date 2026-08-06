@@ -1,0 +1,145 @@
+package mcptools
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/VadimOnix/invest-daddy/internal/tinvest"
+	"github.com/VadimOnix/invest-daddy/internal/tinvest/tinvesttest"
+	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func TestGetPositions(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetPositionsFunc: func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+			return &investapi.PositionsResponse{
+				Money:      []*investapi.MoneyValue{money("rub", 12345.5)},
+				Securities: []*investapi.PositionsSecurities{{InstrumentUid: "uid-sber", Balance: 300, Blocked: 10}},
+			}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetPositions(context.Background(), nil, GetPositionsIn{AccountID: "acc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Money["rub"] != 12345.5 {
+		t.Errorf("money: %+v", out.Money)
+	}
+	if len(out.Securities) != 1 || out.Securities[0].Ticker != "SBER" || out.Securities[0].Balance != 300 || out.Securities[0].Blocked != 10 {
+		t.Errorf("securities: %+v", out.Securities)
+	}
+	if f.Auth() != "Bearer ro" {
+		t.Errorf("auth: %q", f.Auth())
+	}
+}
+
+func TestGetLastPrices(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetLastPricesFunc: func(_ context.Context, r *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error) {
+			if len(r.GetInstrumentId()) != 1 || r.GetInstrumentId()[0] != "uid-sber" {
+				t.Errorf("req ids: %v", r.GetInstrumentId())
+			}
+			return &investapi.GetLastPricesResponse{LastPrices: []*investapi.LastPrice{{
+				InstrumentUid: "uid-sber", Price: tinvest.FloatToQuotation(255.5),
+			}}}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetLastPrices(context.Background(), nil, GetLastPricesIn{InstrumentIDs: []string{"uid-sber"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Prices) != 1 || out.Prices[0].Price != 255.5 || out.Prices[0].Ticker != "SBER" {
+		t.Errorf("prices: %+v", out.Prices)
+	}
+}
+
+func TestGetOperationsPagination(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetOpsByCursorFunc: func(_ context.Context, r *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error) {
+			if r.GetAccountId() != "acc-1" || r.GetCursor() != "cur-0" {
+				t.Errorf("req: %s %s", r.GetAccountId(), r.GetCursor())
+			}
+			if r.GetFrom().AsTime().Year() != 2026 {
+				t.Errorf("from: %v", r.GetFrom().AsTime())
+			}
+			if r.GetLimit() != 100 {
+				t.Errorf("default limit: %d", r.GetLimit())
+			}
+			return &investapi.GetOperationsByCursorResponse{
+				HasNext:    true,
+				NextCursor: "cur-1",
+				Items: []*investapi.OperationItem{{
+					Cursor: "c1", Type: investapi.OperationType_OPERATION_TYPE_BUY,
+					Payment: money("rub", -5000), Date: timestamppb.New(time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)),
+				}},
+			}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetOperations(context.Background(), nil, GetOperationsIn{
+		AccountID: "acc-1", From: "2026-08-01", To: "2026-08-06", Cursor: "cur-0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.HasNext || out.NextCursor != "cur-1" || len(out.Operations) != 1 {
+		t.Errorf("out: %+v", out)
+	}
+	if out.Operations[0].PaymentRUB != -5000 || out.Operations[0].Type == "" {
+		t.Errorf("operation: %+v", out.Operations[0])
+	}
+}
+
+func TestGetOperationsBadDates(t *testing.T) {
+	h := testDeps(t, &tinvesttest.Fake{})
+	if _, _, err := h.GetOperations(context.Background(), nil, GetOperationsIn{AccountID: "a", From: "not-a-date", To: "2026-08-06"}); err == nil {
+		t.Error("want error for bad from")
+	}
+	if _, _, err := h.GetOperations(context.Background(), nil, GetOperationsIn{AccountID: "a", From: "2026-08-01", To: "nope"}); err == nil {
+		t.Error("want error for bad to")
+	}
+}
+
+func TestGetBondDetails(t *testing.T) {
+	mat := time.Date(2041, 5, 15, 0, 0, 0, 0, time.UTC)
+	f := &tinvesttest.Fake{
+		BondByFunc: func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
+			if r.GetIdType() != investapi.InstrumentIdType_INSTRUMENT_ID_TYPE_UID || r.GetId() != "uid-ofz" {
+				t.Errorf("req: %v %s", r.GetIdType(), r.GetId())
+			}
+			return &investapi.BondResponse{Instrument: &investapi.Bond{
+				Uid: "uid-ofz", Ticker: "SU26238", Name: "ОФЗ 26238",
+				Nominal: money("rub", 1000), AciValue: money("rub", 12.3),
+				MaturityDate: timestamppb.New(mat), CouponQuantityPerYear: 2,
+				AmortizationFlag: false, FloatingCouponFlag: false,
+			}}, nil
+		},
+		GetBondCouponsFunc: func(_ context.Context, r *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error) {
+			if r.GetInstrumentId() != "uid-ofz" {
+				t.Errorf("coupons req: %s", r.GetInstrumentId())
+			}
+			return &investapi.GetBondCouponsResponse{Events: []*investapi.Coupon{{
+				CouponNumber: 31, CouponDate: timestamppb.New(time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)),
+				PayOneBond: money("rub", 35.4),
+			}}}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetBondDetails(context.Background(), nil, GetBondDetailsIn{InstrumentID: "uid-ofz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Ticker != "SU26238" || out.NominalRUB != 1000 || out.AciRUB != 12.3 || out.MaturityDate != "2041-05-15" {
+		t.Errorf("passport: %+v", out)
+	}
+	if out.CouponsPerYear != 2 || out.Amortization || out.FloatingCoupon {
+		t.Errorf("flags: %+v", out)
+	}
+	if len(out.Coupons) != 1 || out.Coupons[0].PayOneBondRUB != 35.4 || out.Coupons[0].Date != "2026-11-18" || out.Coupons[0].Number != 31 {
+		t.Errorf("coupons: %+v", out.Coupons)
+	}
+}
