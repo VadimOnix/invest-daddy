@@ -3478,6 +3478,20 @@ git commit -m "feat: sandbox bootstrap and stage-0 smoke script"
 
 ---
 
+## Изменение после ревью Task 6 (2026-08-06)
+
+Адверсариальное ревью риск-движка потребовало редизайн: **reserve-then-commit** вместо check-then-register (конкурентные вызовы пробивали дневные лимиты). Актуальный контракт `internal/risk`:
+
+- `Engine.CheckOrder(in, inst, snap) (*Reservation, error)` — атомарно резервирует дневные счётчики при успехе. `Reservation.Release()` — идемпотентный откат: вызывать ТОЛЬКО при однозначном отказе брокера; при таймауте/неоднозначности резерв сохраняется (fail-closed).
+- `NewCounterStore(path) (*CounterStore, error)` — битый файл счётчиков = ошибка старта, не тихий сброс лимитов.
+- `Audit.Log(...) error`; отказ записи аудита в order_check = отказ заявки.
+- `Snapshot.PositionLots` — ДОСТУПНЫЕ лоты: строить из `GetPositions().Securities[].Balance` **делённого на `inst.Lot`** (Balance — в штуках! брокер сам блокирует штуки открытых селлов), НЕ из quantity портфеля.
+- Task 9: всю локальную валидацию (`idempotency_key` и т.п.) выполнять ДО `CheckOrder` — иначе ранний return после резервации сжигает слот дневного лимита. `Release()` — на каждом пути однозначного отказа.
+- Доля позиции: `(pos+sum)/TotalRUB` (покупка не меняет объём портфеля), fail-closed при TotalRUB ≤ 0.
+- Жёсткая валидация входа: lot > 0, price конечна и > 0, InstrumentID == inst.UID, тип инструмента из allowlist.
+
+Task 9 обязан следовать этому контракту (код Task 9 в плане ниже — устаревший в части CheckOrder/RegisterPosted/snapshot; сигнатуры брать из фактического internal/risk).
+
 ## Примечания для исполнителя
 
 1. **Дрейф API SDK.** Код плана написан против проверенных сигнатур `invest-api-go-sdk v1.40.1` и `go-sdk v1.7.0`. Если поле/метод не компилируется — смотреть `go doc <pkg> <Symbol>` и править механически, не меняя поведение. Известные проверенные факты: `PostOrderRequest.Quantity` — лоты; `OrderId` — идемпотентный ключ ≤36 симв.; пакет `investapi` импортируется путём `.../invest-api-go-sdk/proto`.
