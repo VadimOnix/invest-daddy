@@ -33,52 +33,120 @@ type fileFormat struct {
 	Instruments []Instrument `json:"instruments"`
 }
 
+// fetchFailureCooldown — после неудачного fetch не запускаем новый сетевой
+// вызов минимум столько времени, чтобы недоступный API не долбился на
+// каждый Ensure.
+const fetchFailureCooldown = 30 * time.Second
+
 type Cache struct {
-	mu        sync.Mutex
-	path      string
-	ttl       time.Duration
-	fetch     FetchFunc
+	mu   sync.Mutex
+	cond *sync.Cond // будит горутины, ждущие завершения fetchInFlight
+
+	path  string
+	ttl   time.Duration
+	fetch FetchFunc
+
 	fetchedAt time.Time
+	loaded    bool // true, только если byUID/byTicker реально содержат данные
 	byUID     map[string]Instrument
 	byTicker  map[string][]Instrument
+
+	fileTried     bool // файл на диске читаем не более одного раза за жизнь Cache
+	fetchInFlight bool
+	lastErr       error
+	lastFailedAt  time.Time
 }
 
 func New(path string, ttl time.Duration, fetch FetchFunc) *Cache {
-	return &Cache{path: path, ttl: ttl, fetch: fetch}
+	c := &Cache{path: path, ttl: ttl, fetch: fetch}
+	c.cond = sync.NewCond(&c.mu)
+	return c
 }
 
-// Ensure гарантирует свежий кэш: память → файл → fetch (в этом порядке).
+// Ensure гарантирует свежий кэш: память → файл (один раз за жизнь Cache) →
+// сеть.
+//
+// Сетевой fetch выполняется без удержания мьютекса — конкурентные
+// Resolve/Ensure не блокируются на время сетевого вызова. Пока fetch уже
+// летит, повторные Ensure либо немедленно отдают устаревшие данные (если
+// они уже есть), либо ждут результата текущего fetch (если данных ещё нет
+// вообще). После неудачного fetch действует cooldown (fetchFailureCooldown):
+// соседние Ensure не запускают новый сетевой вызов, а отдают старые данные
+// (если есть) или последнюю ошибку (если данных нет).
 func (c *Cache) Ensure(ctx context.Context) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.byUID != nil && time.Since(c.fetchedAt) < c.ttl {
-		return nil
-	}
-	if c.loadFileLocked() && time.Since(c.fetchedAt) < c.ttl {
-		return nil
-	}
-	list, err := c.fetch(ctx)
-	if err != nil {
-		if c.byUID != nil {
-			return nil // API недоступен — работаем на устаревшем кэше
+	for {
+		if c.loaded && time.Since(c.fetchedAt) < c.ttl {
+			c.mu.Unlock()
+			return nil
 		}
-		return fmt.Errorf("instruments fetch: %w", err)
+
+		if !c.loaded && !c.fileTried {
+			c.fileTried = true
+			c.loadFileLocked()
+			continue
+		}
+
+		if !c.lastFailedAt.IsZero() && time.Since(c.lastFailedAt) < fetchFailureCooldown {
+			loaded, lastErr := c.loaded, c.lastErr
+			c.mu.Unlock()
+			if loaded {
+				return nil
+			}
+			return lastErr
+		}
+
+		if c.fetchInFlight {
+			if c.loaded {
+				c.mu.Unlock()
+				return nil
+			}
+			c.cond.Wait() // отпускает mu, реблокирует перед возвратом
+			continue
+		}
+
+		c.fetchInFlight = true
+		c.mu.Unlock()
+
+		list, err := c.fetch(ctx)
+
+		c.mu.Lock()
+		c.fetchInFlight = false
+		if err != nil {
+			c.lastErr = fmt.Errorf("instruments fetch: %w", err)
+			c.lastFailedAt = time.Now()
+			c.cond.Broadcast()
+			loaded, lastErr := c.loaded, c.lastErr
+			c.mu.Unlock()
+			if loaded {
+				return nil // API недоступен — работаем на устаревшем кэше
+			}
+			return lastErr
+		}
+
+		c.index(list, time.Now())
+		c.lastErr = nil
+		c.lastFailedAt = time.Time{}
+		// Файл на диске — best-effort кэш: ошибка записи не должна валить
+		// Ensure, раз in-memory индекс уже актуален (следующий успешный
+		// fetch или следующий процесс перезапишет файл снова).
+		_ = c.saveFileLocked(list)
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		return nil
 	}
-	c.index(list, time.Now())
-	return c.saveFileLocked(list)
 }
 
-func (c *Cache) loadFileLocked() bool {
+func (c *Cache) loadFileLocked() {
 	data, err := os.ReadFile(c.path)
 	if err != nil {
-		return false
+		return
 	}
 	var f fileFormat
 	if json.Unmarshal(data, &f) != nil {
-		return false
+		return
 	}
 	c.index(f.Instruments, f.FetchedAt)
-	return true
 }
 
 func (c *Cache) saveFileLocked(list []Instrument) error {
@@ -96,14 +164,24 @@ func (c *Cache) saveFileLocked(list []Instrument) error {
 	return os.Rename(tmp, c.path)
 }
 
+// index применяет свежесобранный список инструментов. Пустой список — не
+// данные: реальный справочник MOEX никогда не бывает пустым, поэтому нулевая
+// длина трактуется как "нечего загружать" и не трогает уже имеющийся кэш
+// (ни карты, ни fetchedAt, ни loaded).
 func (c *Cache) index(list []Instrument, at time.Time) {
-	c.byUID = make(map[string]Instrument, len(list))
-	c.byTicker = make(map[string][]Instrument)
-	for _, in := range list {
-		c.byUID[in.UID] = in
-		c.byTicker[in.Ticker] = append(c.byTicker[in.Ticker], in)
+	if len(list) == 0 {
+		return
 	}
+	byUID := make(map[string]Instrument, len(list))
+	byTicker := make(map[string][]Instrument)
+	for _, in := range list {
+		byUID[in.UID] = in
+		byTicker[in.Ticker] = append(byTicker[in.Ticker], in)
+	}
+	c.byUID = byUID
+	c.byTicker = byTicker
 	c.fetchedAt = at
+	c.loaded = true
 }
 
 // Resolve — по uid, затем по уникальному тикеру.
