@@ -9,8 +9,10 @@ import (
 
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -74,62 +76,107 @@ func (f *Fake) Auth() string {
 
 func (f *Fake) GetAccounts(ctx context.Context, r *investapi.GetAccountsRequest) (*investapi.GetAccountsResponse, error) {
 	f.record(ctx, "GetAccounts")
+	if f.GetAccountsFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetAccountsFunc not set")
+	}
 	return f.GetAccountsFunc(ctx, r)
 }
 func (f *Fake) GetPortfolio(ctx context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
 	f.record(ctx, "GetPortfolio")
+	if f.GetPortfolioFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetPortfolioFunc not set")
+	}
 	return f.GetPortfolioFunc(ctx, r)
 }
 func (f *Fake) GetPositions(ctx context.Context, r *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
 	f.record(ctx, "GetPositions")
+	if f.GetPositionsFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetPositionsFunc not set")
+	}
 	return f.GetPositionsFunc(ctx, r)
 }
 func (f *Fake) GetOperationsByCursor(ctx context.Context, r *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error) {
 	f.record(ctx, "GetOperationsByCursor")
+	if f.GetOpsByCursorFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetOpsByCursorFunc not set")
+	}
 	return f.GetOpsByCursorFunc(ctx, r)
 }
 func (f *Fake) GetLastPrices(ctx context.Context, r *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error) {
 	f.record(ctx, "GetLastPrices")
+	if f.GetLastPricesFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetLastPricesFunc not set")
+	}
 	return f.GetLastPricesFunc(ctx, r)
 }
 func (f *Fake) Shares(ctx context.Context, r *investapi.InstrumentsRequest) (*investapi.SharesResponse, error) {
 	f.record(ctx, "Shares")
+	if f.SharesFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: SharesFunc not set")
+	}
 	return f.SharesFunc(ctx, r)
 }
 func (f *Fake) Bonds(ctx context.Context, r *investapi.InstrumentsRequest) (*investapi.BondsResponse, error) {
 	f.record(ctx, "Bonds")
+	if f.BondsFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: BondsFunc not set")
+	}
 	return f.BondsFunc(ctx, r)
 }
 func (f *Fake) Etfs(ctx context.Context, r *investapi.InstrumentsRequest) (*investapi.EtfsResponse, error) {
 	f.record(ctx, "Etfs")
+	if f.EtfsFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: EtfsFunc not set")
+	}
 	return f.EtfsFunc(ctx, r)
 }
 func (f *Fake) Currencies(ctx context.Context, r *investapi.InstrumentsRequest) (*investapi.CurrenciesResponse, error) {
 	f.record(ctx, "Currencies")
+	if f.CurrenciesFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: CurrenciesFunc not set")
+	}
 	return f.CurrenciesFunc(ctx, r)
 }
 func (f *Fake) BondBy(ctx context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
 	f.record(ctx, "BondBy")
+	if f.BondByFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: BondByFunc not set")
+	}
 	return f.BondByFunc(ctx, r)
 }
 func (f *Fake) GetBondCoupons(ctx context.Context, r *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error) {
 	f.record(ctx, "GetBondCoupons")
+	if f.GetBondCouponsFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetBondCouponsFunc not set")
+	}
 	return f.GetBondCouponsFunc(ctx, r)
 }
 func (f *Fake) PostOrder(ctx context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
 	f.record(ctx, "PostOrder")
+	if f.PostOrderFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: PostOrderFunc not set")
+	}
 	return f.PostOrderFunc(ctx, r)
 }
 func (f *Fake) CancelOrder(ctx context.Context, r *investapi.CancelOrderRequest) (*investapi.CancelOrderResponse, error) {
 	f.record(ctx, "CancelOrder")
+	if f.CancelOrderFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: CancelOrderFunc not set")
+	}
 	return f.CancelOrderFunc(ctx, r)
 }
 func (f *Fake) GetOrders(ctx context.Context, r *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
 	f.record(ctx, "GetOrders")
+	if f.GetOrdersFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetOrdersFunc not set")
+	}
 	return f.GetOrdersFunc(ctx, r)
 }
 func (f *Fake) GetOrderState(ctx context.Context, r *investapi.GetOrderStateRequest) (*investapi.OrderState, error) {
 	f.record(ctx, "GetOrderState")
+	if f.GetOrderStateFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetOrderStateFunc not set")
+	}
 	return f.GetOrderStateFunc(ctx, r)
 }
 

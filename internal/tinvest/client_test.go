@@ -2,6 +2,7 @@ package tinvest_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
@@ -52,6 +53,60 @@ func TestRetryOnResourceExhausted(t *testing.T) {
 	}
 	if n != 2 {
 		t.Errorf("calls: %d, want 2", n)
+	}
+}
+
+func TestRetryExhausted(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetAccountsFunc: func(context.Context, *investapi.GetAccountsRequest) (*investapi.GetAccountsResponse, error) {
+			return nil, status.Error(codes.ResourceExhausted, "rate limit")
+		},
+	}
+	cl := newClients(t, f)
+	_, err := cl.Users.GetAccounts(context.Background(), &investapi.GetAccountsRequest{})
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("want ResourceExhausted, got %v", err)
+	}
+	if f.CallCount("GetAccounts") != 3 {
+		t.Errorf("calls: %d, want 3 (initial + 2 retries, then give up)", f.CallCount("GetAccounts"))
+	}
+}
+
+func TestNonRetryableNotRetried(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetAccountsFunc: func(context.Context, *investapi.GetAccountsRequest) (*investapi.GetAccountsResponse, error) {
+			return nil, status.Error(codes.Unavailable, "down")
+		},
+	}
+	cl := newClients(t, f)
+	_, err := cl.Users.GetAccounts(context.Background(), &investapi.GetAccountsRequest{})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("want Unavailable, got %v", err)
+	}
+	if f.CallCount("GetAccounts") != 1 {
+		t.Errorf("calls: %d, want 1 (non-retryable code must not be retried)", f.CallCount("GetAccounts"))
+	}
+}
+
+func TestRetryCtxCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &tinvesttest.Fake{
+		GetAccountsFunc: func(context.Context, *investapi.GetAccountsRequest) (*investapi.GetAccountsResponse, error) {
+			cancel()
+			return nil, status.Error(codes.ResourceExhausted, "rate limit")
+		},
+	}
+	cl := newClients(t, f)
+	_, err := cl.Users.GetAccounts(ctx, &investapi.GetAccountsRequest{})
+	if err == nil {
+		t.Fatal("want error after context cancellation, got nil")
+	}
+	if !errors.Is(err, context.Canceled) && status.Code(err) != codes.Canceled {
+		t.Fatalf("want a context-canceled error, got %v", err)
+	}
+	if f.CallCount("GetAccounts") != 1 {
+		t.Errorf("calls: %d, want 1 (must not retry after ctx cancel)", f.CallCount("GetAccounts"))
 	}
 }
 

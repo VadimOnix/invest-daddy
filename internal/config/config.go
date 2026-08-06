@@ -45,15 +45,24 @@ func Load(getenv func(string) string) (*Config, error) {
 		}
 		return def
 	}
+	sandbox, err := parseBool(getenv("TINVEST_SANDBOX"), "TINVEST_SANDBOX", false)
+	if err != nil {
+		return nil, err
+	}
+	tradingEnabled, err := parseBool(getenv("TRADING_ENABLED"), "TRADING_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+
 	c := &Config{
 		ListenAddr:            get("LISTEN_ADDR", "127.0.0.1:8080"),
 		MCPSecret:             strings.TrimSpace(getenv("MCP_SECRET")),
-		Sandbox:               get("TINVEST_SANDBOX", "false") == "true",
+		Sandbox:               sandbox,
 		TokenRO:               strings.TrimSpace(getenv("TINVEST_TOKEN_RO")),
 		TokenTrade:            strings.TrimSpace(getenv("TINVEST_TOKEN_TRADE")),
 		TokenSandbox:          strings.TrimSpace(getenv("TINVEST_TOKEN_SANDBOX")),
 		AllowedTradeAccountID: strings.TrimSpace(getenv("ALLOWED_TRADE_ACCOUNT_ID")),
-		TradingEnabled:        get("TRADING_ENABLED", "false") == "true",
+		TradingEnabled:        tradingEnabled,
 		KillSwitchFile:        get("KILL_SWITCH_FILE", "./data/killswitch"),
 		CacheDir:              get("CACHE_DIR", "./data"),
 		AuditLogFile:          get("AUDIT_LOG_FILE", "./data/audit.jsonl"),
@@ -68,7 +77,6 @@ func Load(getenv func(string) string) (*Config, error) {
 		}
 	}
 
-	var err error
 	if c.MaxOrderRUB, err = parseFloat(get("MAX_ORDER_RUB", "10000"), "MAX_ORDER_RUB"); err != nil {
 		return nil, err
 	}
@@ -80,6 +88,19 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 	if c.MaxOrdersPerDay, err = strconv.Atoi(get("MAX_ORDERS_PER_DAY", "10")); err != nil {
 		return nil, fmt.Errorf("MAX_ORDERS_PER_DAY: %w", err)
+	}
+
+	if c.MaxOrderRUB <= 0 {
+		return nil, fmt.Errorf("MAX_ORDER_RUB must be > 0, got %v", c.MaxOrderRUB)
+	}
+	if c.MaxTurnoverPerDay <= 0 {
+		return nil, fmt.Errorf("MAX_TURNOVER_PER_DAY must be > 0, got %v", c.MaxTurnoverPerDay)
+	}
+	if c.MaxOrdersPerDay <= 0 {
+		return nil, fmt.Errorf("MAX_ORDERS_PER_DAY must be > 0, got %d", c.MaxOrdersPerDay)
+	}
+	if c.MaxPositionShare <= 0 || c.MaxPositionShare > 1 {
+		return nil, fmt.Errorf("MAX_POSITION_SHARE must be in (0, 1], got %v", c.MaxPositionShare)
 	}
 
 	if len(c.MCPSecret) < 32 {
@@ -111,6 +132,22 @@ func parseFloat(s, name string) (float64, error) {
 	return v, nil
 }
 
+// parseBool делает строгий разбор булевых env-переменных: пустая строка —
+// значение по умолчанию, иначе только валидные strconv.ParseBool-значения
+// (1/t/T/TRUE/true/True/0/f/F/FALSE/false/False). Опечатка — ошибка, а не
+// молчаливое false.
+func parseBool(raw, name string, def bool) (bool, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s: invalid boolean %q", name, raw)
+	}
+	return v, nil
+}
+
 func (c *Config) ReadToken() string {
 	if c.Sandbox {
 		return c.TokenSandbox
@@ -138,8 +175,11 @@ func (c *Config) TradingAllowed() (bool, string) {
 	if len(c.Whitelist) == 0 {
 		return false, "instrument whitelist is empty"
 	}
-	if _, err := os.Stat(c.KillSwitchFile); err == nil {
+	switch _, err := os.Stat(c.KillSwitchFile); {
+	case err == nil:
 		return false, "kill switch file present: " + c.KillSwitchFile
+	case !os.IsNotExist(err):
+		return false, "kill switch state unknown: " + err.Error()
 	}
 	return true, ""
 }

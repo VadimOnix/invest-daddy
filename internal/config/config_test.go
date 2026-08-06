@@ -114,6 +114,85 @@ func TestKillSwitch(t *testing.T) {
 	}
 }
 
+func TestBoolParsing(t *testing.T) {
+	m := valid()
+	delete(m, "TINVEST_TOKEN_RO")
+	m["TINVEST_SANDBOX"] = "1"
+	m["TINVEST_TOKEN_SANDBOX"] = "t"
+	c, err := Load(env(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Sandbox {
+		t.Error("TINVEST_SANDBOX=1 must parse as Sandbox=true")
+	}
+
+	m["TINVEST_SANDBOX"] = "TRUE"
+	c, err = Load(env(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Sandbox {
+		t.Error("TINVEST_SANDBOX=TRUE must parse as Sandbox=true")
+	}
+
+	m["TINVEST_SANDBOX"] = "bogus"
+	if _, err := Load(env(m)); err == nil || !strings.Contains(err.Error(), "TINVEST_SANDBOX") {
+		t.Errorf("want Load error mentioning TINVEST_SANDBOX, got %v", err)
+	}
+
+	m2 := valid()
+	m2["TRADING_ENABLED"] = "bogus"
+	if _, err := Load(env(m2)); err == nil || !strings.Contains(err.Error(), "TRADING_ENABLED") {
+		t.Errorf("want Load error mentioning TRADING_ENABLED, got %v", err)
+	}
+}
+
+func TestKillSwitchFailClosed(t *testing.T) {
+	m := valid()
+	m["TRADING_ENABLED"] = "true"
+	m["TINVEST_TOKEN_TRADE"] = "t"
+	m["ALLOWED_TRADE_ACCOUNT_ID"] = "a"
+	m["INSTRUMENT_WHITELIST"] = "SBER"
+	// Путь с NUL-байтом: os.Stat вернёт ошибку, отличную от "не существует"
+	// (EINVAL), на всех поддерживаемых платформах (darwin/linux).
+	m["KILL_SWITCH_FILE"] = "\x00bad"
+	c, err := Load(env(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, reason := c.TradingAllowed()
+	if ok || !strings.Contains(reason, "kill switch state unknown") {
+		t.Errorf("stat error must fail closed, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestLimitsRange(t *testing.T) {
+	m := valid()
+	m["MAX_POSITION_SHARE"] = "10"
+	if _, err := Load(env(m)); err == nil {
+		t.Error("want error for MAX_POSITION_SHARE=10 (>1)")
+	}
+
+	m = valid()
+	m["MAX_POSITION_SHARE"] = "0"
+	if _, err := Load(env(m)); err == nil {
+		t.Error("want error for MAX_POSITION_SHARE=0")
+	}
+
+	m = valid()
+	m["MAX_ORDER_RUB"] = "-5"
+	if _, err := Load(env(m)); err == nil {
+		t.Error("want error for MAX_ORDER_RUB=-5")
+	}
+
+	m = valid()
+	m["MAX_ORDERS_PER_DAY"] = "0"
+	if _, err := Load(env(m)); err == nil {
+		t.Error("want error for MAX_ORDERS_PER_DAY=0")
+	}
+}
+
 func TestLimitsParsing(t *testing.T) {
 	m := valid()
 	m["MAX_ORDER_RUB"] = "5000.5"

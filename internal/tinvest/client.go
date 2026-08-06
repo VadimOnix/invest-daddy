@@ -3,7 +3,6 @@ package tinvest
 import (
 	"context"
 	"crypto/tls"
-	"strings"
 	"time"
 
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
@@ -78,7 +77,7 @@ func retryInterceptor() grpc.UnaryClientInterceptor {
 		for attempt := 0; ; attempt++ {
 			err := invoker(ctx, method, req, reply, cc, opts...)
 			if err == nil || status.Code(err) != codes.ResourceExhausted ||
-				attempt >= maxRetries-1 || strings.HasSuffix(method, "OrdersService/PostOrder") {
+				attempt >= maxRetries-1 || method == investapi.OrdersService_PostOrder_FullMethodName {
 				return err
 			}
 			select {
