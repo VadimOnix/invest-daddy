@@ -2,10 +2,14 @@ package risk
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/VadimOnix/invest-daddy/internal/config"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
@@ -42,7 +46,11 @@ func testEngine(t *testing.T, cfg *config.Config) *Engine {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { audit.Close() })
-	return NewEngine(cfg, NewCounterStore(filepath.Join(dir, "counters.json")), audit)
+	cs, err := NewCounterStore(filepath.Join(dir, "counters.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewEngine(cfg, cs, audit)
 }
 
 var sber = instruments.Instrument{UID: "uid-sber", Ticker: "SBER", Lot: 10, Currency: "rub", Type: "share"}
@@ -62,8 +70,12 @@ func intent() OrderIntent {
 
 func TestHappyPath(t *testing.T) {
 	e := testEngine(t, testConfig(t))
-	if err := e.CheckOrder(intent(), sber, snap()); err != nil {
+	res, err := e.CheckOrder(intent(), sber, snap())
+	if err != nil {
 		t.Fatalf("must pass: %v", err)
+	}
+	if res == nil || res.Sum != 5000 {
+		t.Fatalf("want reservation with sum 5000, got %+v", res)
 	}
 }
 
@@ -71,7 +83,7 @@ func TestWrongAccount(t *testing.T) {
 	e := testEngine(t, testConfig(t))
 	i := intent()
 	i.AccountID = "acc-main"
-	if err := e.CheckOrder(i, sber, snap()); !errors.Is(err, ErrAccountForbidden) {
+	if _, err := e.CheckOrder(i, sber, snap()); !errors.Is(err, ErrAccountForbidden) {
 		t.Fatalf("want ErrAccountForbidden, got %v", err)
 	}
 }
@@ -79,7 +91,7 @@ func TestWrongAccount(t *testing.T) {
 func TestTradingDisabled(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.TradingEnabled = false
-	if err := testEngine(t, cfg).CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTradingDisabled) {
+	if _, err := testEngine(t, cfg).CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTradingDisabled) {
 		t.Fatalf("want ErrTradingDisabled, got %v", err)
 	}
 }
@@ -87,17 +99,17 @@ func TestTradingDisabled(t *testing.T) {
 func TestKillSwitchBlocks(t *testing.T) {
 	cfg := testConfig(t)
 	os.WriteFile(cfg.KillSwitchFile, nil, 0o644)
-	if err := testEngine(t, cfg).CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTradingDisabled) {
+	if _, err := testEngine(t, cfg).CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTradingDisabled) {
 		t.Fatalf("want ErrTradingDisabled, got %v", err)
 	}
 }
 
 func TestWhitelist(t *testing.T) {
 	e := testEngine(t, testConfig(t))
-	other := instruments.Instrument{UID: "uid-x", Ticker: "GAZP", Lot: 10, Currency: "rub"}
+	other := instruments.Instrument{UID: "uid-x", Ticker: "GAZP", Lot: 10, Currency: "rub", Type: "share"}
 	i := intent()
 	i.InstrumentID = "uid-x"
-	if err := e.CheckOrder(i, other, snap()); !errors.Is(err, ErrNotWhitelisted) {
+	if _, err := e.CheckOrder(i, other, snap()); !errors.Is(err, ErrNotWhitelisted) {
 		t.Fatalf("want ErrNotWhitelisted, got %v", err)
 	}
 }
@@ -105,10 +117,10 @@ func TestWhitelist(t *testing.T) {
 func TestNonRubRejected(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Whitelist["uid-usd"] = struct{}{}
-	usd := instruments.Instrument{UID: "uid-usd", Ticker: "AAPL", Lot: 1, Currency: "usd"}
+	usd := instruments.Instrument{UID: "uid-usd", Ticker: "AAPL", Lot: 1, Currency: "usd", Type: "share"}
 	i := intent()
 	i.InstrumentID = "uid-usd"
-	if err := testEngine(t, cfg).CheckOrder(i, usd, snap()); !errors.Is(err, ErrUnsupportedCurrency) {
+	if _, err := testEngine(t, cfg).CheckOrder(i, usd, snap()); !errors.Is(err, ErrUnsupportedCurrency) {
 		t.Fatalf("want ErrUnsupportedCurrency, got %v", err)
 	}
 }
@@ -117,24 +129,35 @@ func TestOrderTooBig(t *testing.T) {
 	e := testEngine(t, testConfig(t))
 	i := intent()
 	i.Lots = 5 // 5*10*250 = 12500 > 10000
-	if err := e.CheckOrder(i, sber, snap()); !errors.Is(err, ErrOrderTooBig) {
+	if _, err := e.CheckOrder(i, sber, snap()); !errors.Is(err, ErrOrderTooBig) {
 		t.Fatalf("want ErrOrderTooBig, got %v", err)
 	}
 }
 
 func TestDailyOrderCount(t *testing.T) {
-	e := testEngine(t, testConfig(t))
-	e.RegisterPosted(intent(), 5000)
-	e.RegisterPosted(intent(), 5000)
-	if err := e.CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTooManyOrders) {
+	e := testEngine(t, testConfig(t)) // MAX_ORDERS_PER_DAY=2
+	if _, err := e.CheckOrder(intent(), sber, snap()); err != nil {
+		t.Fatalf("order 1 must pass: %v", err)
+	}
+	if _, err := e.CheckOrder(intent(), sber, snap()); err != nil {
+		t.Fatalf("order 2 must pass: %v", err)
+	}
+	if _, err := e.CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTooManyOrders) {
 		t.Fatalf("want ErrTooManyOrders, got %v", err)
 	}
 }
 
 func TestDailyTurnover(t *testing.T) {
-	e := testEngine(t, testConfig(t))
-	e.RegisterPosted(intent(), 12000) // осталось 3000 из 15000
-	if err := e.CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTurnoverLimit) {
+	cfg := testConfig(t)
+	cfg.MaxOrdersPerDay = 10 // изолируем именно лимит оборота от лимита числа заявок
+	e := testEngine(t, cfg)
+	// 3 заявки по 5000 = 15000, укладывается день-в-день; 4-я выталкивает за лимит.
+	for i := 0; i < 3; i++ {
+		if _, err := e.CheckOrder(intent(), sber, snap()); err != nil {
+			t.Fatalf("order %d must pass: %v", i+1, err)
+		}
+	}
+	if _, err := e.CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTurnoverLimit) {
 		t.Fatalf("want ErrTurnoverLimit, got %v", err)
 	}
 }
@@ -143,8 +166,9 @@ func TestShortForbidden(t *testing.T) {
 	e := testEngine(t, testConfig(t))
 	i := intent()
 	i.Direction = "sell"
-	i.Lots = 5 // позиция всего 4 лота
-	if err := e.CheckOrder(i, sber, snap()); !errors.Is(err, ErrShortForbidden) {
+	i.Lots = 5 // позиция всего 4 лота; заодно 5*10*250=12500 > MAX_ORDER_RUB —
+	// шорт должен отклоняться раньше и вместо проверки размера заявки.
+	if _, err := e.CheckOrder(i, sber, snap()); !errors.Is(err, ErrShortForbidden) {
 		t.Fatalf("want ErrShortForbidden, got %v", err)
 	}
 }
@@ -153,16 +177,29 @@ func TestInsufficientCash(t *testing.T) {
 	e := testEngine(t, testConfig(t))
 	s := snap()
 	s.FreeRUB = 1000
-	if err := e.CheckOrder(intent(), sber, s); !errors.Is(err, ErrInsufficientCash) {
+	if _, err := e.CheckOrder(intent(), sber, s); !errors.Is(err, ErrInsufficientCash) {
 		t.Fatalf("want ErrInsufficientCash, got %v", err)
 	}
 }
 
+// Доля считается к ТЕКУЩЕМУ TotalRUB (покупка меняет состав портфеля, не
+// итог): (10000+5000)/100000 = 0.15.
 func TestPositionShare(t *testing.T) {
 	cfg := testConfig(t)
-	cfg.MaxPositionShare = 0.10
-	if err := testEngine(t, cfg).CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrPositionShare) {
+	cfg.MaxPositionShare = 0.10 // 0.15 > 0.10 — должно сработать
+	if _, err := testEngine(t, cfg).CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrPositionShare) {
 		t.Fatalf("want ErrPositionShare, got %v", err)
+	}
+}
+
+func TestPositionShareFailsClosedOnUnknownTotal(t *testing.T) {
+	e := testEngine(t, testConfig(t))
+	for _, total := range []float64{0, -1, math.Inf(1), math.NaN()} {
+		s := snap()
+		s.TotalRUB = total
+		if _, err := e.CheckOrder(intent(), sber, s); !errors.Is(err, ErrPositionShare) {
+			t.Errorf("total=%v: want ErrPositionShare, got %v", total, err)
+		}
 	}
 }
 
@@ -170,10 +207,11 @@ func TestSellSkipsCashAndShare(t *testing.T) {
 	e := testEngine(t, testConfig(t))
 	s := snap()
 	s.FreeRUB = 0
+	s.TotalRUB = 0 // тоже не должно иметь значения для sell
 	i := intent()
 	i.Direction = "sell"
 	i.Lots = 2
-	if err := e.CheckOrder(i, sber, s); err != nil {
+	if _, err := e.CheckOrder(i, sber, s); err != nil {
 		t.Fatalf("sell within position must pass: %v", err)
 	}
 }
@@ -185,11 +223,190 @@ func TestAuditWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewEngine(testConfig(t), NewCounterStore(filepath.Join(dir, "c.json")), audit)
-	e.CheckOrder(intent(), sber, snap())
+	cs, err := NewCounterStore(filepath.Join(dir, "c.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(testConfig(t), cs, audit)
+	if _, err := e.CheckOrder(intent(), sber, snap()); err != nil {
+		t.Fatal(err)
+	}
 	audit.Close()
 	data, _ := os.ReadFile(path)
 	if !strings.Contains(string(data), `"event":"order_check"`) || !strings.Contains(string(data), `"ts"`) {
 		t.Errorf("audit content: %s", data)
+	}
+}
+
+// Аудит обязан отражать и отклонённые заявки, не только успешные — это
+// журнал попыток, а не только исполнений.
+func TestAuditWritesRejection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	audit, err := OpenAudit(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := NewCounterStore(filepath.Join(dir, "c.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(testConfig(t), cs, audit)
+	i := intent()
+	i.AccountID = "acc-main"
+	if _, err := e.CheckOrder(i, sber, snap()); err == nil {
+		t.Fatal("expected rejection")
+	}
+	audit.Close()
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), `"event":"order_check"`) ||
+		!strings.Contains(string(data), ErrAccountForbidden.Error()) {
+		t.Errorf("audit must record the rejection verdict: %s", data)
+	}
+}
+
+// Если аудит-лог недоступен, заявка отклоняется целиком — включая уже
+// сделанную бронь в счётчиках, которая обязана откатиться (иначе лимит
+// расходуется на заявку, которая никогда не будет отправлена брокеру).
+func TestCheckOrderFailsClosedWhenAuditUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	audit, err := OpenAudit(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := NewCounterStore(filepath.Join(dir, "c.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(testConfig(t), cs, audit)
+	audit.Close() // ломаем аудит-лог до проверки
+
+	if _, err := e.CheckOrder(intent(), sber, snap()); err == nil {
+		t.Fatal("want error when audit log is unavailable")
+	}
+	orders, turnover := cs.Get(time.Now().UTC().Format("2006-01-02"))
+	if orders != 0 || turnover != 0 {
+		t.Errorf("reservation must be released when audit fails, got orders=%d turnover=%v", orders, turnover)
+	}
+}
+
+func TestNewEnginePanicsOnNilDeps(t *testing.T) {
+	cfg := testConfig(t)
+	dir := t.TempDir()
+	audit, err := OpenAudit(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer audit.Close()
+	cs, err := NewCounterStore(filepath.Join(dir, "c.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s: want panic, got none", name)
+			}
+		}()
+		fn()
+	}
+	mustPanic("nil counters", func() { NewEngine(cfg, nil, audit) })
+	mustPanic("nil audit", func() { NewEngine(cfg, cs, nil) })
+}
+
+// --- Input hardening: раздел B рабочего задания -----------------------
+
+func TestRejectsInvalidInputs(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*OrderIntent, *instruments.Instrument)
+		wantErr error
+	}{
+		{"lots zero", func(i *OrderIntent, _ *instruments.Instrument) { i.Lots = 0 }, ErrInvalidOrder},
+		{"lots negative", func(i *OrderIntent, _ *instruments.Instrument) { i.Lots = -1 }, ErrInvalidOrder},
+		{"price zero", func(i *OrderIntent, _ *instruments.Instrument) { i.Price = 0 }, ErrInvalidOrder},
+		{"price negative", func(i *OrderIntent, _ *instruments.Instrument) { i.Price = -1 }, ErrInvalidOrder},
+		{"price NaN", func(i *OrderIntent, _ *instruments.Instrument) { i.Price = math.NaN() }, ErrInvalidOrder},
+		{"price +Inf", func(i *OrderIntent, _ *instruments.Instrument) { i.Price = math.Inf(1) }, ErrInvalidOrder},
+		{"lot zero", func(_ *OrderIntent, in *instruments.Instrument) { in.Lot = 0 }, ErrInvalidOrder},
+		{"lot negative", func(_ *OrderIntent, in *instruments.Instrument) { in.Lot = -1 }, ErrInvalidOrder},
+		{"direction empty", func(i *OrderIntent, _ *instruments.Instrument) { i.Direction = "" }, ErrInvalidOrder},
+		{"direction BUY uppercase", func(i *OrderIntent, _ *instruments.Instrument) { i.Direction = "BUY" }, ErrInvalidOrder},
+		{"direction Sell mixed case", func(i *OrderIntent, _ *instruments.Instrument) { i.Direction = "Sell" }, ErrInvalidOrder},
+		{"instrument id mismatch", func(i *OrderIntent, _ *instruments.Instrument) { i.InstrumentID = "uid-other" }, ErrInvalidOrder},
+		{"instrument type futures", func(_ *OrderIntent, in *instruments.Instrument) { in.Type = "futures" }, ErrNotWhitelisted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := testEngine(t, testConfig(t))
+			i := intent()
+			inst := sber
+			tc.mutate(&i, &inst)
+			_, err := e.CheckOrder(i, inst, snap())
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("want %v, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+// --- Reserve-then-commit: раздел A рабочего задания --------------------
+
+// 20 конкурентных заявок при MAX_ORDERS_PER_DAY=2 не должны пропустить
+// больше двух — Reserve обязан быть одной атомарной секцией "прочитать
+// лимит + занять место", иначе параллельные заявки могут все увидеть один
+// и тот же остаток лимита до того, как кто-либо из них его займёт (TOCTOU).
+func TestConcurrentReservationsRespectDailyCap(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.MaxOrdersPerDay = 2
+	cfg.MaxTurnoverPerDay = 1_000_000 // не должен быть узким местом в этом тесте
+	e := testEngine(t, cfg)
+
+	var succeeded int64
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := e.CheckOrder(intent(), sber, snap()); err == nil {
+				atomic.AddInt64(&succeeded, 1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if succeeded != 2 {
+		t.Fatalf("want exactly 2 successful reservations out of 20, got %d", succeeded)
+	}
+	orders, _ := e.counters.Get(e.today())
+	if orders != 2 {
+		t.Errorf("counter store must show exactly 2 orders, got %d", orders)
+	}
+}
+
+func TestReservationReleaseFreesSlot(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.MaxOrdersPerDay = 1
+	e := testEngine(t, cfg)
+
+	res1, err := e.CheckOrder(intent(), sber, snap())
+	if err != nil {
+		t.Fatalf("first order must pass: %v", err)
+	}
+	if _, err := e.CheckOrder(intent(), sber, snap()); !errors.Is(err, ErrTooManyOrders) {
+		t.Fatalf("second order must be capped: %v", err)
+	}
+
+	if err := res1.Release(); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if err := res1.Release(); err != nil { // идемпотентность: повторный Release — no-op
+		t.Fatalf("second release must be a no-op, got: %v", err)
+	}
+
+	if _, err := e.CheckOrder(intent(), sber, snap()); err != nil {
+		t.Fatalf("slot must be free after release: %v", err)
 	}
 }

@@ -2,11 +2,21 @@ package risk
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 )
+
+// ErrAuditUnavailable — истинный сбой аудит-лога: ни основную запись, ни
+// текстовый фолбэк записать не удалось (файл закрыт/недоступен/диск
+// переполнен). Отличать от "данные не сериализовались, но фолбэк-строка
+// на диске есть" — второе Log тоже возвращает ошибкой (см. Log), но НЕ
+// оборачивает в ErrAuditUnavailable, потому что аудит-след по факту
+// существует, просто в урезанном формате.
+var ErrAuditUnavailable = errors.New("risk: audit log unavailable")
 
 // Audit — JSONL-лог: одна строка на событие, полные тела запросов/ответов.
 type Audit struct {
@@ -18,25 +28,73 @@ func OpenAudit(path string) (*Audit, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	return &Audit{f: f}, nil
 }
 
-func (a *Audit) Log(event string, data any) {
+// Log пишет одну JSON-строку {ts, event, data}. Если data не сериализуется
+// (например, math.Inf/NaN во float-полях — типично для аудита ИМЕННО
+// отклонённой из-за таких значений заявки), пишется фолбэк-строка
+// {ts, event, marshal_error, data_fmt} — data_fmt получает %+v данных как
+// обычная JSON-строка, экранирование берёт на себя json.Marshal, так что
+// фолбэк гарантированно валиден.
+//
+// Log возвращает ошибку в обоих деградированных случаях, но они РАЗНЫЕ по
+// смыслу и НЕ равнозначны для вызывающей стороны:
+//   - фолбэк успешно записан на диск (data не сериализовалась, запись
+//     деградировала, но аудит-след есть) — возвращается обычная ошибка;
+//   - записать не удалось вообще ничего (диск, права, закрытый файл) —
+//     возвращается ошибка, оборачивающая ErrAuditUnavailable.
+//
+// Это разделение принципиально для CheckOrder: он обязан отказывать в
+// торговле только при истинной недоступности аудита (errors.Is(...,
+// ErrAuditUnavailable)), а не всякий раз, когда сами отклоняемые данные
+// (например, NaN в цене невалидной заявки) не влезли в JSON как есть —
+// иначе причина отказа заявки подменялась бы нерелевантной "аудит
+// недоступен" вместо настоящей (ErrInvalidOrder и т.п.).
+func (a *Audit) Log(event string, data any) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
 	line, err := json.Marshal(map[string]any{
-		"ts":    time.Now().UTC().Format(time.RFC3339Nano),
+		"ts":    ts,
 		"event": event,
 		"data":  data,
 	})
+	var marshalErr error
 	if err != nil {
-		return
+		marshalErr = err
+		line, err = json.Marshal(map[string]any{
+			"ts":            ts,
+			"event":         event,
+			"marshal_error": marshalErr.Error(),
+			"data_fmt":      fmt.Sprintf("%+v", data),
+		})
+		if err != nil {
+			// Даже фолбэк не сериализуется — крайне маловероятно (там только
+			// строки), но это уже настоящая недоступность аудита.
+			return fmt.Errorf("%w: fallback marshal failed: %v", ErrAuditUnavailable, err)
+		}
 	}
-	a.f.Write(append(line, '\n'))
+	if _, err := a.f.Write(append(line, '\n')); err != nil {
+		return fmt.Errorf("%w: write: %v", ErrAuditUnavailable, err)
+	}
+	if marshalErr != nil {
+		return fmt.Errorf("risk: audit data not serializable, wrote fallback: %w", marshalErr)
+	}
+	return nil
 }
 
-func (a *Audit) Close() error { return a.f.Close() }
+// Close nil-safe: закрытие уже отсутствующего/неоткрытого журнала — не
+// паника, а no-op (удобно для defer/Cleanup на путях, где Audit мог не
+// успеть создаться).
+func (a *Audit) Close() error {
+	if a == nil {
+		return nil
+	}
+	return a.f.Close()
+}
