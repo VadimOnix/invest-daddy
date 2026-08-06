@@ -2,8 +2,16 @@
 # Setup:
 #   cloudflared tunnel create tinvest-mcp
 #   cloudflared tunnel route dns tinvest-mcp mcp.example.com
-# Плюс Cloudflare Access: политика Service Token на hostname — второй слой
-# поверх MCP_SECRET.
+#   cloudflared tunnel create пишет креды в ~/.cloudflared/<UUID>.json —
+#   скопировать (не переместить, если планируешь запускать команды tunnel
+#   повторно с той же учёткой) в путь credentials-file ниже:
+#     cp ~/.cloudflared/<UUID>.json /etc/cloudflared/tinvest-mcp.json
+#
+# Access — ВТОРОЙ СЛОЙ, НО НЕ АВТОМАТИЧЕСКИЙ: файл ниже не включает его.
+# Политика (Application + Service Token) на этот hostname настраивается
+# отдельно в Zero Trust dashboard (One More Step > Access > Applications).
+# Без неё запросы доходят до сервера защищённые только Bearer MCP_SECRET.
+# Чек-лист см. в README, раздел «Деплой».
 tunnel: tinvest-mcp
 credentials-file: /etc/cloudflared/tinvest-mcp.json
 

@@ -9,6 +9,9 @@ MCP-сервер для T-Invest API: чтение портфелей + лими
     set -a; source .env; set +a
     make build && ./bin/tinvest-mcp
 
+`source` — башизм; в POSIX `sh` тот же эффект даёт встроенная команда `.`:
+`set -a; . .env; set +a`.
+
 MCP-эндпоинт: `http://127.0.0.1:8080/mcp`, заголовок `Authorization: Bearer $MCP_SECRET`.
 
 ## Инструменты
@@ -42,12 +45,46 @@ Kill switch: `touch $KILL_SWITCH_FILE` — торговля мгновенно �
 
 ## Деплой
 
-`deploy/systemd/tinvest-mcp.service` (EnvironmentFile `/etc/tinvest-mcp.env`,
-chmod 600; данные в `/var/lib/tinvest-mcp`: `CACHE_DIR`, `AUDIT_LOG_FILE`,
-`KILL_SWITCH_FILE`). Внешний доступ — `deploy/cloudflared/config.yml`
-(Cloudflare Tunnel + Access, входящие порты не открываются).
-
 Сборка: `CGO_ENABLED=0` (статический бинарник), см. `Makefile`.
+
+Провижининг (systemd, `deploy/systemd/tinvest-mcp.service`):
+
+    useradd --system --no-create-home --shell /usr/sbin/nologin tinvest
+    install -m 755 bin/tinvest-mcp /usr/local/bin/tinvest-mcp
+    install -m 600 .env /etc/tinvest-mcp.env
+    cp deploy/systemd/tinvest-mcp.service /etc/systemd/system/
+    systemctl daemon-reload && systemctl enable --now tinvest-mcp
+
+Каталог `/var/lib/tinvest-mcp` создаёт `StateDirectory=` из юнита (chown
+`tinvest:tinvest`, до старта `ExecStart`) — руками `mkdir` не нужен. В
+`/etc/tinvest-mcp.env` для продакшена указать абсолютные пути внутри этого
+каталога, а не относительные дефолты `./data/...` из `.env.example`:
+
+    CACHE_DIR=/var/lib/tinvest-mcp
+    AUDIT_LOG_FILE=/var/lib/tinvest-mcp/audit.jsonl
+    KILL_SWITCH_FILE=/var/lib/tinvest-mcp/killswitch
+
+`AUDIT_LOG_FILE` — только дозапись (append-only); сервер сам его не ротирует
+и не бэкапит. Настроить `logrotate` (или аналог) и резервное копирование
+каталога отдельно.
+
+Внешний доступ — `deploy/cloudflared/config.yml` (Cloudflare Tunnel, входящие
+порты на VPS не открываются вообще). Чтобы туннель тоже переживал ребут:
+`cloudflared service install` (ставит свой systemd-юнит) либо написать
+аналогичный `tinvest-mcp.service` юнит вручную.
+
+Чек-лист перед боевым трафиком:
+
+- [ ] `systemctl status tinvest-mcp` — `active (running)`; `/var/lib/tinvest-mcp`
+      создан и принадлежит `tinvest:tinvest`.
+- [ ] `/etc/tinvest-mcp.env` — `chmod 600`.
+- [ ] `cloudflared tunnel info tinvest-mcp` — коннекторы подняты, DNS-запись создана.
+- [ ] **Cloudflare Access настроен отдельно от `config.yml`.** Файл туннеля
+      его не создаёт и не включает — политика (Application + Service Token)
+      на hostname настраивается вручную в Zero Trust dashboard. Пока её нет,
+      hostname защищён снаружи только Bearer-слоем (`MCP_SECRET`), без
+      второго слоя.
+- [ ] Ротация и бэкап `AUDIT_LOG_FILE` настроены вне приложения.
 
 ## Токены
 
