@@ -57,7 +57,7 @@
   {
    "id": 7,
    "subject": "Task 7: MCP read: list_accounts, get_portfolio",
-   "status": "pending",
+   "status": "completed",
    "blockedBy": [
     5,
     6
@@ -67,7 +67,7 @@
   {
    "id": 8,
    "subject": "Task 8: MCP read: positions, prices, operations, bonds",
-   "status": "pending",
+   "status": "completed",
    "blockedBy": [
     7
    ],
@@ -76,7 +76,7 @@
   {
    "id": 9,
    "subject": "Task 9: MCP trade-инструменты, guard, идемпотентность",
-   "status": "pending",
+   "status": "completed",
    "blockedBy": [
     7
    ],
@@ -85,7 +85,7 @@
   {
    "id": 10,
    "subject": "Task 10: HTTP-сервер: auth, streamable MCP, main",
-   "status": "pending",
+   "status": "completed",
    "blockedBy": [
     8,
     9
@@ -95,7 +95,7 @@
   {
    "id": 11,
    "subject": "Task 11: Деплой-артефакты и README",
-   "status": "pending",
+   "status": "completed",
    "blockedBy": [
     10
    ],
@@ -111,5 +111,5 @@
    "description": "**Goal:** Полный цикл на реальной песочнице: счёт создан и пополнен, read-инструменты отвечают, лимитка выставлена, риск-лимиты отбивают нарушения.\n\n**USER-ORDERED GATE — NON-SKIPPABLE.** This task was requested by the user in the current conversation. It MUST NOT be closed by walking around it, by declaring it \"verified inline\", or by substituting a cheaper check. Close only after every item in `acceptanceCriteria` has been re-validated independently, with output captured.\n\n**Files:**\n- Create: `cmd/sandbox-bootstrap/main.go`, `scripts/sandbox_smoke.sh`\n\n**Acceptance Criteria:**\n- [ ] sandbox-bootstrap открывает счёт и зачисляет 100 000 ₽ (вывод: account_id)\n- [ ] sandbox_smoke.sh: initialize → tools/list (10 инструментов) → list_accounts → get_portfolio → post_limit_order → get_orders, все 200 без isError, вывод содержит order-posted\n- [ ] заявка сверх MAX_ORDER_RUB отклонена (limit-rejected, текст MAX_ORDER_RUB)\n- [ ] вывод обоих прогонов сохранён\n\n**Verify:** `TINVEST_SANDBOX=true ./scripts/sandbox_smoke.sh` → SMOKE OK (нужен TINVEST_TOKEN_SANDBOX от пользователя)\n\nПолные шаги и код: docs/superpowers/plans/2026-08-06-tinvest-mcp.md, Task 12.\n\n```json:metadata\n{\"userGate\": true, \"tags\": [\"user-gate\"], \"requiresUserSpecification\": false, \"files\": [\"cmd/sandbox-bootstrap/main.go\", \"scripts/sandbox_smoke.sh\"], \"verifyCommand\": \"./scripts/sandbox_smoke.sh\", \"acceptanceCriteria\": [\"bootstrap opens+funds account\", \"smoke full cycle ok\", \"over-limit rejected MAX_ORDER_RUB\", \"outputs captured\"], \"requireEvidenceTokens\": [[\"order-posted\", \"SMOKE OK\"], [\"limit-rejected\", \"MAX_ORDER_RUB\"]], \"modelTier\": \"standard\"}\n```"
   }
  ],
- "lastUpdated": "2026-08-06T17:46:08.811878+00:00"
+ "lastUpdated": "2026-08-06T20:06:22.733114+00:00"
 }
