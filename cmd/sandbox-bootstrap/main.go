@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
 
@@ -27,7 +28,15 @@ func main() {
 	}
 	defer cl.Conn.Close()
 
-	accountID, err := bootstrap(context.Background(), cl, cfg.TokenSandbox, 100_000)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Идемпотентности здесь намеренно нет: это ручной шаг этапа 0, а не
+	// автоматизация. Повторный запуск открывает НОВЫЙ счёт в песочнице (со
+	// своим пополнением), а не возвращает уже существующий — при повторном
+	// запуске (например, после таймаута) проверьте песочницу вручную, чтобы
+	// не плодить лишние счета.
+	accountID, err := bootstrap(ctx, cl, cfg.TokenSandbox, 100_000)
 	if err != nil {
 		log.Fatalf("bootstrap: %v", err)
 	}

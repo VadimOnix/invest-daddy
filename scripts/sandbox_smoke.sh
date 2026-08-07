@@ -15,9 +15,28 @@ TICKER="${SMOKE_TICKER:-SBER}"
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-rpc() { # rpc <id> <method> <params-json>
-  curl -sS -X POST "$URL" -H "$AUTH" -H "$CT" -H "$ACCEPT" \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"$2\",\"params\":$3}"
+RPC_ID=0
+SID=""
+HDRS=$(mktemp)
+trap 'rm -f "$HDRS"' EXIT
+
+# rpc <method> <params-json> — растущий id запроса (не хардкод). Сервер
+# (mcp-go-sdk StreamableHTTPHandler) трактует POST без заголовка
+# Mcp-Session-Id как запрос НОВОЙ, ещё не инициализированной сессии — любой
+# метод, кроме initialize, в такой сессии отклоняется с protocol-level
+# error "invalid during session initialization". Поэтому после initialize
+# (где SID уже известен) заголовок обязателен на каждом следующем вызове;
+# notifications/initialized сессии не требуется — go-sdk проверяет только
+# сам факт initialize (empirically verified, см. отчёт задачи).
+rpc() {
+  RPC_ID=$((RPC_ID + 1))
+  local method="$1" params="$2"
+  local body="{\"jsonrpc\":\"2.0\",\"id\":$RPC_ID,\"method\":\"$method\",\"params\":$params}"
+  if [ -n "$SID" ]; then
+    curl -sS -D "$HDRS" -X POST "$URL" -H "$AUTH" -H "$CT" -H "$ACCEPT" -H "Mcp-Session-Id: $SID" -d "$body"
+  else
+    curl -sS -D "$HDRS" -X POST "$URL" -H "$AUTH" -H "$CT" -H "$ACCEPT" -d "$body"
+  fi
 }
 
 check() { # check <label> <output>; падает при error/isError
@@ -28,13 +47,16 @@ check() { # check <label> <output>; падает при error/isError
 }
 
 tool() { # tool <name> <arguments-json>
-  rpc 9 tools/call "{\"name\":\"$1\",\"arguments\":$2}"
+  rpc tools/call "{\"name\":\"$1\",\"arguments\":$2}"
 }
 
-out=$(rpc 1 initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}')
+out=$(rpc initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}')
 check initialize "$out"
+SID=$(awk 'tolower($1)=="mcp-session-id:"{print $2}' "$HDRS" | tr -d '\r')
+[ -n "$SID" ] || fail "no Mcp-Session-Id header in initialize response"
+echo "session: $SID"
 
-out=$(rpc 2 tools/list '{}')
+out=$(rpc tools/list '{}')
 check tools/list "$out"
 echo "$out" | grep -q '"post_limit_order"' || fail "trade tools not registered"
 for t in list_accounts get_portfolio get_positions get_operations get_last_prices get_bond_details cancel_order get_orders get_order_state; do
