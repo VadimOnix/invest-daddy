@@ -2,6 +2,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -33,5 +34,25 @@ func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", Auth(cfg.MCPSecret, streamable))
 	mux.Handle("/mcp/", Auth(cfg.MCPSecret, streamable))
+	// /healthz — намеренно БЕЗ Auth: контейнерные healthcheck'и (Docker/Coolify)
+	// не имеют доступа к MCP_SECRET. Тело ответа не должно нести ничего из cfg.
+	mux.HandleFunc("/healthz", healthz)
 	return mux
+}
+
+type healthzBody struct {
+	Status  string `json:"status"`
+	Version string `json:"version"`
+}
+
+// healthz — неаутентифицированный liveness-пробник. Отвечает только статикой
+// (статус + версия сборки), никаких данных из config.Config.
+func healthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(healthzBody{Status: "ok", Version: Version})
 }

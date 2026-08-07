@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -89,6 +90,18 @@ func TestAuthRequired(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
+
+	// /healthz — контейнерный healthcheck не может держать секрет, поэтому
+	// именно этот путь обязан оставаться доступным без Authorization, в отличие
+	// от /mcp выше.
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("/healthz without auth: status %d, want 200", resp.StatusCode)
+	}
 }
 
 func TestInitializeWithAuth(t *testing.T) {
@@ -131,5 +144,64 @@ func TestInitializeWithTunneledHost(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status: %d, body: %s", resp.StatusCode, body)
+	}
+}
+
+// TestHealthzNoAuth — контейнерный healthcheck ходит без секрета: /healthz
+// обязан отвечать 200 и своим JSON-телом не должен палить конфигурацию
+// (в частности MCP_SECRET).
+func TestHealthzNoAuth(t *testing.T) {
+	ts := httptest.NewServer(testHandler(t))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), secret) {
+		t.Errorf("healthz body leaks MCP_SECRET: %s", raw)
+	}
+
+	var body struct {
+		Status  string `json:"status"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	if body.Status != "ok" {
+		t.Errorf("status = %q, want %q", body.Status, "ok")
+	}
+	if body.Version != Version {
+		t.Errorf("version = %q, want %q", body.Version, Version)
+	}
+}
+
+// TestHealthzMethodNotAllowed — /healthz — это только GET; всё остальное 405.
+func TestHealthzMethodNotAllowed(t *testing.T) {
+	ts := httptest.NewServer(testHandler(t))
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/healthz", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("status: %d, want 405", resp.StatusCode)
 	}
 }

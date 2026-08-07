@@ -45,6 +45,10 @@ Kill switch: `touch $KILL_SWITCH_FILE` — торговля мгновенно �
 
 ## Деплой
 
+Через Coolify из образа `ghcr.io/vadimonix/invest-daddy` (GitHub Actions собирает его
+на пуш тега) — см. `docs/deploy-coolify.md`. Ниже — альтернативный путь: голый бинарник
+под systemd.
+
 Сборка: `CGO_ENABLED=0` (статический бинарник), см. `Makefile`.
 
 Провижининг (systemd, `deploy/systemd/tinvest-mcp.service`):

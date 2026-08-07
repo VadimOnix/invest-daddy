@@ -1,0 +1,7 @@
+.env
+data/
+bin/
+.git/
+.idea/
+docs/
+.claude/
