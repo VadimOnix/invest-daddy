@@ -204,3 +204,52 @@ func TestGetPortfolioEmpty(t *testing.T) {
 		t.Errorf("positions: %+v", out.Positions)
 	}
 }
+
+// TestGetPortfolioZeroTotalsFallsBackToPositions воспроизводит баг со
+// «Смарт-счётом»: T-Invest отдаёт TotalAmountPortfolio и все семь
+// TotalAmount<Class> нулевыми/незаполненными, хотя позиции держат реальную
+// стоимость. TotalRUB должен считаться как сумма стоимостей позиций
+// (qty*price + qty*nkd), а не оставаться нулём.
+func TestGetPortfolioZeroTotalsFallsBackToPositions(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetPortfolioFunc: func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+			return &investapi.PortfolioResponse{
+				// TotalAmountPortfolio и все TotalAmount<Class> намеренно не
+				// заполнены (nil) — именно так ведёт себя API для «Смарт-счёта».
+				Positions: []*investapi.PortfolioPosition{
+					{
+						InstrumentUid:        "uid-sber",
+						InstrumentType:       "share",
+						Quantity:             tinvest.FloatToQuotation(10),
+						AveragePositionPrice: money("rub", 90),
+						CurrentPrice:         money("rub", 100),
+						CurrentNkd:           money("rub", 0),
+					},
+					{
+						InstrumentUid:        "uid-ofz",
+						InstrumentType:       "bond",
+						Quantity:             tinvest.FloatToQuotation(5),
+						AveragePositionPrice: money("rub", 190),
+						CurrentPrice:         money("rub", 200),
+					},
+				},
+			}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetPortfolio(context.Background(), nil, GetPortfolioIn{AccountID: "acc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.TotalRUB != 2000 {
+		t.Errorf("total: %v, want 2000 (fallback to sum of position values)", out.TotalRUB)
+	}
+	for _, p := range out.Positions {
+		if math.Abs(p.Share-0.5) > 1e-9 {
+			t.Errorf("position %s share: %v, want 0.5", p.UID, p.Share)
+		}
+	}
+	if len(out.Aggregates) != 0 {
+		t.Errorf("aggregates should stay empty when all class totals are zero: %+v", out.Aggregates)
+	}
+}

@@ -89,26 +89,12 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 	}
 	out := GetPortfolioOut{AccountID: in.AccountID, Aggregates: map[string]AggregateOut{}, Positions: []PositionOut{}}
 
-	// total_amount_portfolio — авторитетное значение из API; сумма по классам —
-	// запасной вариант на случай, если поле не заполнено (нулевое значение).
-	if v := tinvest.MoneyToFloat(resp.GetTotalAmountPortfolio()); v != 0 {
-		out.TotalRUB = v
-	} else {
-		for _, m := range classes {
-			out.TotalRUB += tinvest.MoneyToFloat(m)
-		}
-	}
-	for name, m := range classes {
-		v := tinvest.MoneyToFloat(m)
-		if v == 0 {
-			continue
-		}
-		agg := AggregateOut{ValueRUB: v}
-		if out.TotalRUB > 0 {
-			agg.Share = v / out.TotalRUB
-		}
-		out.Aggregates[name] = agg
-	}
+	// Предварительный проход: считаем стоимость каждой позиции заранее (без
+	// Share — он зависит от ещё не посчитанного TotalRUB), чтобы сумму можно
+	// было использовать как третий запасной вариант для TotalRUB ниже, не
+	// пересчитывая ValueRUB дважды.
+	positions := make([]PositionOut, 0, len(resp.GetPositions()))
+	var positionsSum float64
 	for _, p := range resp.GetPositions() {
 		qty := tinvest.QuotationToFloat(p.GetQuantity())
 		cur := tinvest.MoneyToFloat(p.GetCurrentPrice())
@@ -124,6 +110,38 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 		if inst, ok := h.Cache.Resolve(p.GetInstrumentUid()); ok {
 			pos.Ticker, pos.Name = inst.Ticker, inst.Name
 		}
+		positionsSum += pos.ValueRUB
+		positions = append(positions, pos)
+	}
+
+	// total_amount_portfolio — авторитетное значение из API; сумма по классам —
+	// запасной вариант на случай, если поле не заполнено (нулевое значение).
+	// Если и она нулевая (напр. «Смарт-счёт»: API не заполняет ни
+	// total_amount_portfolio, ни один из семи total_amount_<class>, хотя
+	// позиции держат реальную стоимость), третий запасной вариант — сумма
+	// стоимостей позиций.
+	if v := tinvest.MoneyToFloat(resp.GetTotalAmountPortfolio()); v != 0 {
+		out.TotalRUB = v
+	} else {
+		for _, m := range classes {
+			out.TotalRUB += tinvest.MoneyToFloat(m)
+		}
+		if out.TotalRUB == 0 {
+			out.TotalRUB = positionsSum
+		}
+	}
+	for name, m := range classes {
+		v := tinvest.MoneyToFloat(m)
+		if v == 0 {
+			continue
+		}
+		agg := AggregateOut{ValueRUB: v}
+		if out.TotalRUB > 0 {
+			agg.Share = v / out.TotalRUB
+		}
+		out.Aggregates[name] = agg
+	}
+	for _, pos := range positions {
 		if out.TotalRUB > 0 {
 			pos.Share = pos.ValueRUB / out.TotalRUB
 		}
