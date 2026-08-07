@@ -68,6 +68,9 @@ Kill switch: `touch $KILL_SWITCH_FILE` — торговля мгновенно �
 и не бэкапит. Настроить `logrotate` (или аналог) и резервное копирование
 каталога отдельно.
 
+Опционально: `TINVEST_APP_NAME` переопределяет имя приложения, которое сервер
+передаёт T-Invest API (по умолчанию `VadimOnix.invest-daddy`); трогать обычно не нужно.
+
 Внешний доступ — `deploy/cloudflared/config.yml` (Cloudflare Tunnel, входящие
 порты на VPS не открываются вообще). Чтобы туннель тоже переживал ребут:
 `cloudflared service install` (ставит свой systemd-юнит) либо написать

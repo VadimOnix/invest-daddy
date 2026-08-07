@@ -191,6 +191,7 @@ func TestGetOperationsLimitClamp(t *testing.T) {
 
 func TestGetBondDetails(t *testing.T) {
 	mat := time.Date(2041, 5, 15, 0, 0, 0, 0, time.UTC)
+	offer := time.Date(2031, 5, 15, 0, 0, 0, 0, time.UTC)
 	f := &tinvesttest.Fake{
 		BondByFunc: func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
 			if r.GetIdType() != investapi.InstrumentIdType_INSTRUMENT_ID_TYPE_UID || r.GetId() != "uid-ofz" {
@@ -199,8 +200,9 @@ func TestGetBondDetails(t *testing.T) {
 			return &investapi.BondResponse{Instrument: &investapi.Bond{
 				Uid: "uid-ofz", Ticker: "SU26238", Name: "ОФЗ 26238",
 				Nominal: money("rub", 1000), AciValue: money("rub", 12.3),
-				MaturityDate: timestamppb.New(mat), CouponQuantityPerYear: 2,
-				AmortizationFlag: false, FloatingCouponFlag: false,
+				MaturityDate: timestamppb.New(mat), CallDate: timestamppb.New(offer),
+				CouponQuantityPerYear: 2,
+				AmortizationFlag:      false, FloatingCouponFlag: false,
 			}}, nil
 		},
 		GetBondCouponsFunc: func(_ context.Context, r *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error) {
@@ -218,7 +220,7 @@ func TestGetBondDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Ticker != "SU26238" || out.NominalRUB != 1000 || out.AciRUB != 12.3 || out.MaturityDate != "2041-05-15" {
+	if out.Ticker != "SU26238" || out.NominalRUB != 1000 || out.AciRUB != 12.3 || out.MaturityDate != "2041-05-15" || out.OfferDate != "2031-05-15" {
 		t.Errorf("passport: %+v", out)
 	}
 	if out.CouponsPerYear != 2 || out.Amortization || out.FloatingCoupon {
@@ -226,6 +228,30 @@ func TestGetBondDetails(t *testing.T) {
 	}
 	if len(out.Coupons) != 1 || out.Coupons[0].PayOneBondRUB != 35.4 || out.Coupons[0].Date != "2026-11-18" || out.Coupons[0].Number != 31 {
 		t.Errorf("coupons: %+v", out.Coupons)
+	}
+}
+
+// CallDate — proto3 optional (nil, если у облигации нет оферты): OfferDate
+// обязан остаться пустой строкой (omitempty), а не нулевым временем
+// (0001-01-01) или паникой на разыменовании nil-таймстампа.
+func TestGetBondDetailsNoCallDateOmitsOfferDate(t *testing.T) {
+	f := &tinvesttest.Fake{
+		BondByFunc: func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
+			return &investapi.BondResponse{Instrument: &investapi.Bond{
+				Uid: "uid-ofz", Ticker: "SU26238", MaturityDate: timestamppb.New(time.Now().AddDate(1, 0, 0)),
+			}}, nil
+		},
+		GetBondCouponsFunc: func(context.Context, *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error) {
+			return &investapi.GetBondCouponsResponse{}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetBondDetails(context.Background(), nil, GetBondDetailsIn{InstrumentID: "uid-ofz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.OfferDate != "" {
+		t.Errorf("offer_date: want empty for bond without CallDate, got %q", out.OfferDate)
 	}
 }
 

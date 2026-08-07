@@ -125,6 +125,17 @@ func TestNonRubRejected(t *testing.T) {
 	}
 }
 
+// Валюта из кэша инструментов не гарантированно в нижнем регистре — сравнение
+// обязано быть case-insensitive, как и в trade.go (EqualFold там же).
+func TestRubCurrencyCaseInsensitive(t *testing.T) {
+	e := testEngine(t, testConfig(t))
+	upper := sber
+	upper.Currency = "RUB"
+	if _, err := e.CheckOrder(intent(), upper, snap()); err != nil {
+		t.Fatalf("uppercase RUB currency must pass whitelist+currency check: %v", err)
+	}
+}
+
 func TestOrderTooBig(t *testing.T) {
 	e := testEngine(t, testConfig(t))
 	i := intent()

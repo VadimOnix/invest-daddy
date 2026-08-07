@@ -305,6 +305,7 @@ type GetBondDetailsOut struct {
 	NominalRUB     float64     `json:"nominal_rub"`
 	AciRUB         float64     `json:"aci_rub"` // накопленный купонный доход
 	MaturityDate   string      `json:"maturity_date"`
+	OfferDate      string      `json:"offer_date,omitempty" jsonschema:"дата оферты (call), пусто если нет"`
 	CouponsPerYear int32       `json:"coupons_per_year"`
 	Amortization   bool        `json:"amortization"`
 	FloatingCoupon bool        `json:"floating_coupon"`
@@ -327,6 +328,12 @@ func (h *Handlers) GetBondDetails(ctx context.Context, _ *mcp.CallToolRequest, i
 		CouponsPerYear: b.GetCouponQuantityPerYear(),
 		Amortization:   b.GetAmortizationFlag(), FloatingCoupon: b.GetFloatingCouponFlag(),
 		Coupons: []CouponOut{},
+	}
+	// GetCallDate — proto3 optional: nil, если у облигации нет оферты. Не
+	// вызывать .AsTime() на нём безусловно (нулевой таймстамп отформатировался
+	// бы в 0001-01-01 — вводящее в заблуждение значение вместо пустого поля).
+	if b.GetCallDate() != nil {
+		out.OfferDate = b.GetCallDate().AsTime().Format("2006-01-02")
 	}
 	// "От сегодня" — включительно: купон, уже выплаченный сегодня, должен
 	// остаться в списке, поэтому From — начало текущих суток UTC, а не

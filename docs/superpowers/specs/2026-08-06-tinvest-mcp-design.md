@@ -48,7 +48,9 @@ deploy/cloudflared/config.yml
 
 Read (RO-токен): `list_accounts`, `get_portfolio` (тикеры+названия, агрегация по классам),
 `get_positions`, `get_operations` (GetOperationsByCursor, пагинация),
-`get_last_prices`, `get_bond_details` (купоны, оферта, дюрация, амортизация).
+`get_last_prices`, `get_bond_details` (купоны, оферта, амортизация; дюрация: API её не
+отдаёт; вычисление из купонов не реализовано умышленно — YAGNI, купонный график в ответе
+достаточен).
 
 Trade (TRADE-токен, только разрешённый счёт): `post_limit_order`, `cancel_order`,
 `get_orders`, `get_order_state`. Рыночных заявок нет. Шорты и маржа отсекаются валидацией.

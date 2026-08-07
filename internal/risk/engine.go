@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -189,7 +190,7 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 	if !e.cfg.InWhitelist(inst.UID) && !e.cfg.InWhitelist(inst.Ticker) {
 		return 0, fmt.Errorf("%w: %s (%s)", ErrNotWhitelisted, inst.Ticker, inst.UID)
 	}
-	if inst.Currency != "rub" {
+	if !strings.EqualFold(inst.Currency, "rub") {
 		return 0, fmt.Errorf("%w: %s is %s", ErrUnsupportedCurrency, inst.Ticker, inst.Currency)
 	}
 	if !instrumentTypes[inst.Type] {
