@@ -426,3 +426,52 @@ func TestGetBondDetailsAcceptsTickerAndHandlesForeignNominal(t *testing.T) {
 		t.Errorf("foreign coupon must not populate PayOneBondRUB: %+v", out.Coupons)
 	}
 }
+
+func TestSearchInstrumentsAndOrderBookAndTradingStatus(t *testing.T) {
+	f := tradeFake(t)
+	f.GetOrderBookFunc = func(_ context.Context, r *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error) {
+		if r.GetInstrumentId() != "uid-ofz" {
+			t.Errorf("want uid-ofz, got %q", r.GetInstrumentId())
+		}
+		if r.GetDepth() != 10 {
+			t.Errorf("depth 5 must snap to T-Invest bucket 10, got %d", r.GetDepth())
+		}
+		return &investapi.GetOrderBookResponse{
+			InstrumentUid: "uid-ofz",
+			Depth:         10,
+			LastPrice:     tinvest.FloatToQuotation(98.5),
+			Bids:          []*investapi.Order{{Price: tinvest.FloatToQuotation(98.4), Quantity: 15}},
+			Asks:          []*investapi.Order{{Price: tinvest.FloatToQuotation(98.6), Quantity: 20}},
+		}, nil
+	}
+	h, _, _ := tradeDeps(t, f)
+	// Обогатим кэш номиналом ОФЗ для проверки пересчёта стакана в рубли.
+	h.Cache = testDeps(t, f).Cache
+
+	_, searchOut, err := h.SearchInstruments(context.Background(), nil, SearchInstrumentsIn{Query: "сбер"})
+	if err != nil {
+		t.Fatalf("SearchInstruments: %v", err)
+	}
+	if len(searchOut.Instruments) != 1 || searchOut.Instruments[0].Ticker != "SBER" || !searchOut.Instruments[0].Whitelisted {
+		t.Errorf("unexpected search result: %+v", searchOut.Instruments)
+	}
+
+	_, obOut, err := h.GetOrderBook(context.Background(), nil, GetOrderBookIn{InstrumentID: "SU26238", Depth: 5})
+	if err != nil {
+		t.Fatalf("GetOrderBook: %v", err)
+	}
+	if len(obOut.Bids) != 1 || obOut.Bids[0].Price != 98.4 || obOut.Bids[0].PriceRUB != 984 {
+		t.Errorf("unexpected orderbook bids: %+v", obOut.Bids)
+	}
+	if len(obOut.Asks) != 1 || obOut.Asks[0].Price != 98.6 || obOut.Asks[0].PriceRUB != 986 {
+		t.Errorf("unexpected orderbook asks: %+v", obOut.Asks)
+	}
+
+	_, stOut, err := h.GetTradingStatus(context.Background(), nil, struct{}{})
+	if err != nil {
+		t.Fatalf("GetTradingStatus: %v", err)
+	}
+	if stOut.Mode != "live" || !stOut.TradingAllowed || stOut.OrdersRemainingToday != 10 {
+		t.Errorf("unexpected trading status: %+v", stOut)
+	}
+}

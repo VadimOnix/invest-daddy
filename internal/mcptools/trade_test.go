@@ -938,3 +938,44 @@ func TestPostOrderPreCanceledCtxReleasesReservation(t *testing.T) {
 		t.Errorf("daily reservation must be released when PostOrder never started, got %d", orders)
 	}
 }
+
+func TestPaperTradingSimulatesOrderWithoutCallingBroker(t *testing.T) {
+	f := tradeFake(t)
+	h, cfg, counters := tradeDepsWithEnv(t, f, map[string]string{
+		"TRADING_ENABLED":     "false",
+		"PAPER_TRADING":       "true",
+		"TINVEST_TOKEN_TRADE": "", // в paper-режиме торговый токен не нужен вообще
+	})
+
+	_, out, err := h.PostLimitOrder(context.Background(), nil, buyIn())
+	if err != nil {
+		t.Fatalf("paper order within limits must succeed: %v", err)
+	}
+	if out.Status != "PAPER_SIMULATED" || !strings.HasPrefix(out.OrderID, "paper-") {
+		t.Errorf("unexpected paper out: %+v", out)
+	}
+	if f.CallCount("PostOrder") != 0 {
+		t.Errorf("paper mode must NEVER call PostOrder, got %d", f.CallCount("PostOrder"))
+	}
+	orders, turnover := counters.Get(today())
+	if orders != 1 || turnover != 5000 {
+		t.Errorf("paper mode must still reserve daily counters: orders=%d turnover=%v", orders, turnover)
+	}
+	auditBytes, _ := os.ReadFile(cfg.AuditLogFile)
+	if !strings.Contains(string(auditBytes), `"event":"order_paper"`) {
+		t.Errorf("audit log must contain order_paper event, got: %s", auditBytes)
+	}
+
+	// Нарушение лимита в paper-режиме отклоняется точно так же, как в бою.
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) { in.Lots = 10 })); !errors.Is(err, risk.ErrOrderTooBig) {
+		t.Fatalf("want ErrOrderTooBig in paper mode, got %v", err)
+	}
+
+	// Чтение заявок в paper-режиме без TRADE-токена идёт через RO-токен.
+	if _, _, err := h.GetOrders(context.Background(), nil, GetOrdersIn{AccountID: "acc-exp"}); err != nil {
+		t.Fatalf("GetOrders in paper mode without trade token must work via RO token: %v", err)
+	}
+	if f.Auth() != "Bearer ro" {
+		t.Errorf("GetOrders without trade token must use RO token, got %q", f.Auth())
+	}
+}

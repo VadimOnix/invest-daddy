@@ -205,3 +205,41 @@ func TestHealthzMethodNotAllowed(t *testing.T) {
 		t.Errorf("status: %d, want 405", resp.StatusCode)
 	}
 }
+
+func TestToolsListExposesNewToolsAndAnnotations(t *testing.T) {
+	ts := httptest.NewServer(testHandler(t))
+	defer ts.Close()
+
+	initResp := post(t, ts.URL+"/mcp", "Bearer "+secret)
+	sid := initResp.Header.Get("Mcp-Session-Id")
+	initResp.Body.Close()
+	if sid == "" {
+		t.Fatal("missing Mcp-Session-Id")
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Mcp-Session-Id", sid)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	s := string(raw)
+
+	for _, name := range []string{"search_instruments", "get_order_book", "get_trading_status"} {
+		if !strings.Contains(s, `"`+name+`"`) {
+			t.Errorf("expected tool %q in tools/list, got: %s", name, s)
+		}
+	}
+	if !strings.Contains(s, `"readOnlyHint":true`) {
+		t.Errorf("expected readOnlyHint:true in tools/list annotations, got: %s", s)
+	}
+	if !strings.Contains(s, `"destructiveHint":true`) {
+		t.Errorf("expected destructiveHint:true in tools/list annotations, got: %s", s)
+	}
+}

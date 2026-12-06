@@ -33,6 +33,7 @@ type Fake struct {
 	GetPositionsFunc   func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error)
 	GetOpsByCursorFunc func(context.Context, *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error)
 	GetLastPricesFunc  func(context.Context, *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error)
+	GetOrderBookFunc   func(context.Context, *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error)
 	SharesFunc         func(context.Context, *investapi.InstrumentsRequest) (*investapi.SharesResponse, error)
 	BondsFunc          func(context.Context, *investapi.InstrumentsRequest) (*investapi.BondsResponse, error)
 	EtfsFunc           func(context.Context, *investapi.InstrumentsRequest) (*investapi.EtfsResponse, error)
@@ -111,6 +112,13 @@ func (f *Fake) GetLastPrices(ctx context.Context, r *investapi.GetLastPricesRequ
 		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetLastPricesFunc not set")
 	}
 	return f.GetLastPricesFunc(ctx, r)
+}
+func (f *Fake) GetOrderBook(ctx context.Context, r *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error) {
+	f.record(ctx, "GetOrderBook")
+	if f.GetOrderBookFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetOrderBookFunc not set")
+	}
+	return f.GetOrderBookFunc(ctx, r)
 }
 func (f *Fake) Shares(ctx context.Context, r *investapi.InstrumentsRequest) (*investapi.SharesResponse, error) {
 	f.record(ctx, "Shares")

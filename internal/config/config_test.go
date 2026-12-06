@@ -250,3 +250,30 @@ func TestWhitelistCaseInsensitive(t *testing.T) {
 		t.Errorf("expected case-insensitive whitelist match")
 	}
 }
+
+func TestPaperTradingConfig(t *testing.T) {
+	m := valid()
+	m["PAPER_TRADING"] = "true"
+	if _, err := Load(env(m)); err == nil {
+		t.Fatal("PAPER_TRADING without ALLOWED_TRADE_ACCOUNT_ID must fail")
+	}
+
+	m["ALLOWED_TRADE_ACCOUNT_ID"] = "acc-exp"
+	m["INSTRUMENT_WHITELIST"] = "SBER"
+	c, err := Load(env(m))
+	if err != nil {
+		t.Fatalf("PAPER_TRADING with RO token + account must pass without trade token: %v", err)
+	}
+	if !c.PaperTrading || c.TradingEnabled {
+		t.Errorf("unexpected mode flags: %+v", c)
+	}
+	if ok, reason := c.TradingAllowed(); !ok {
+		t.Errorf("paper trading with whitelist must be allowed, got reason=%q", reason)
+	}
+
+	m["TRADING_ENABLED"] = "true"
+	m["TINVEST_TOKEN_TRADE"] = "t.trade"
+	if _, err := Load(env(m)); err == nil {
+		t.Error("TRADING_ENABLED and PAPER_TRADING together must fail as mutually exclusive")
+	}
+}
