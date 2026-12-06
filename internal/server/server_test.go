@@ -243,3 +243,31 @@ func TestToolsListExposesNewToolsAndAnnotations(t *testing.T) {
 		t.Errorf("expected destructiveHint:true in tools/list annotations, got: %s", s)
 	}
 }
+
+func TestNewHTTPServerHasTimeoutsAndBodyLimit(t *testing.T) {
+	m := map[string]string{"MCP_SECRET": secret, "TINVEST_TOKEN_RO": "ro"}
+	cfg, err := config.Load(func(k string) string { return m[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := NewHTTPServer(cfg, &mcptools.Handlers{Cfg: cfg})
+	if httpSrv.ReadHeaderTimeout <= 0 || httpSrv.IdleTimeout <= 0 {
+		t.Errorf("expected non-zero ReadHeaderTimeout and IdleTimeout, got %+v", httpSrv)
+	}
+
+	ts := httptest.NewServer(testHandler(t))
+	defer ts.Close()
+	huge := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"pad":"` + strings.Repeat("x", 2<<20) + `"}}`
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(huge))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Errorf("expected oversized body (>1MiB) to be rejected, got 200 OK")
+	}
+}

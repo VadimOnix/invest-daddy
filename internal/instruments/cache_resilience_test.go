@@ -229,3 +229,45 @@ func TestEnsureFetchPanicRecovers(t *testing.T) {
 		t.Error("resolve after recovered panic + successful refetch failed")
 	}
 }
+
+func TestEnsureColdWaitHonorsContextWithoutPoisoningSharedFetch(t *testing.T) {
+	c := New(filepath.Join(t.TempDir(), "instruments.json"), 24*time.Hour,
+		func(ctx context.Context) ([]Instrument, error) {
+			select {
+			case <-time.After(80 * time.Millisecond):
+				return fixed(), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var caller2Err error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(5 * time.Millisecond)
+		caller2Err = c.Ensure(context.Background())
+	}()
+
+	start := time.Now()
+	err1 := c.Ensure(shortCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(err1, context.DeadlineExceeded) {
+		t.Fatalf("caller 1 with short deadline: want DeadlineExceeded, got %v", err1)
+	}
+	if elapsed > 60*time.Millisecond {
+		t.Errorf("caller 1 waited %v despite 15ms context deadline", elapsed)
+	}
+
+	wg.Wait()
+	if caller2Err != nil {
+		t.Fatalf("caller 2 must succeed (short caller 1 must not poison shared fetch): %v", caller2Err)
+	}
+	if _, ok := c.Resolve("SBER"); !ok {
+		t.Error("expected cache populated after shared fetch completed")
+	}
+}

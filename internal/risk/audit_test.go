@@ -85,3 +85,36 @@ func TestAuditCloseNilSafe(t *testing.T) {
 		t.Errorf("nil Audit.Close must be a no-op, got %v", err)
 	}
 }
+
+func TestAuditReopenWritesToNewFileAfterRename(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	a, err := OpenAudit(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	if err := a.Log("before_rotate", map[string]any{"n": 1}); err != nil {
+		t.Fatal(err)
+	}
+	rotated := path + ".1"
+	if err := os.Rename(path, rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reopen(); err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	if err := a.Log("after_rotate", map[string]any{"n": 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldBytes, _ := os.ReadFile(rotated)
+	newBytes, _ := os.ReadFile(path)
+	if !strings.Contains(string(oldBytes), "before_rotate") || strings.Contains(string(oldBytes), "after_rotate") {
+		t.Errorf("unexpected rotated file content: %s", oldBytes)
+	}
+	if !strings.Contains(string(newBytes), "after_rotate") {
+		t.Errorf("expected new file to receive post-reopen events, got: %s", newBytes)
+	}
+}

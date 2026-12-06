@@ -125,3 +125,20 @@ func TestPostOrderNotRetried(t *testing.T) {
 		t.Errorf("PostOrder calls: %d, want 1 (no retry)", f.CallCount("PostOrder"))
 	}
 }
+
+func TestDefaultCallDeadlineInjectedWhenMissing(t *testing.T) {
+	sawDeadline := false
+	f := &tinvesttest.Fake{
+		GetAccountsFunc: func(ctx context.Context, _ *investapi.GetAccountsRequest) (*investapi.GetAccountsResponse, error) {
+			_, sawDeadline = ctx.Deadline()
+			return &investapi.GetAccountsResponse{}, nil
+		},
+	}
+	cl := newClients(t, f)
+	if _, err := cl.Users.GetAccounts(context.Background(), &investapi.GetAccountsRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if !sawDeadline {
+		t.Error("expected DialOptions to inject a default per-RPC deadline when caller ctx has none")
+	}
+}
