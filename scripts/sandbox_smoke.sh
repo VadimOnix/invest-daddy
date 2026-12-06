@@ -59,7 +59,7 @@ echo "session: $SID"
 out=$(rpc tools/list '{}')
 check tools/list "$out"
 echo "$out" | grep -q '"post_limit_order"' || fail "trade tools not registered"
-for t in list_accounts get_portfolio get_positions get_operations get_last_prices get_bond_details cancel_order get_orders get_order_state; do
+for t in list_accounts get_portfolio get_positions get_operations get_last_prices get_order_book get_bond_details search_instruments get_trading_status cancel_order get_orders get_order_state; do
   echo "$out" | grep -q "\"$t\"" || fail "tool $t missing"
 done
 

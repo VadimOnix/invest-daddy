@@ -1,11 +1,16 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.1.0
 WORKDIR /src
 COPY go.mod go.sum ./
 ENV GOPRIVATE=github.com/russianinvestments/*
 RUN apk add --no-cache git && go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/tinvest-mcp ./cmd/tinvest-mcp
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags "-s -w -X github.com/VadimOnix/invest-daddy/internal/server.Version=${VERSION#v}" \
+    -o /out/tinvest-mcp ./cmd/tinvest-mcp
 RUN mkdir -p /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot
@@ -18,4 +23,5 @@ ENV LISTEN_ADDR=0.0.0.0:8080 \
     KILL_SWITCH_FILE=/data/killswitch
 VOLUME /data
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["/tinvest-mcp", "-healthcheck"]
 ENTRYPOINT ["/tinvest-mcp"]

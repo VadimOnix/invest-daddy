@@ -22,13 +22,15 @@ T-Invest API из его локации (шаг 7). Гео-блок вне РФ 
    - `MCP_SECRET` — случайная строка, ≥32 символов;
    - `TINVEST_TOKEN_RO` — токен на чтение T-Invest API;
    - `TINVEST_SANDBOX=false`;
-   - `TRADING_ENABLED=false`;
+   - `TRADING_ENABLED=false` (для этапа 2 включить `PAPER_TRADING=true` и указать `ALLOWED_TRADE_ACCOUNT_ID` + `INSTRUMENT_WHITELIST`);
    - `LISTEN_ADDR=0.0.0.0:8080` — уже установлено в образе, дублировать не обязательно;
    - `CACHE_DIR` / `AUDIT_LOG_FILE` / `KILL_SWITCH_FILE` — уже указывают на пути внутри
      `/data` в образе, трогать не нужно, если volume смонтирован именно на `/data`.
-5. **Healthcheck**: `GET /healthz`, порт `8080`. Эндпоинт сознательно не аутентифицирован
-   (иначе healthcheck держал бы секрет) и ничего не отдаёт из конфигурации — только
-   `{"status":"ok","version":"0.1.0"}`.
+5. **Healthcheck**: образ уже содержит встроенный `HEALTHCHECK CMD ["/tinvest-mcp", "-healthcheck"]`
+   (проверяет `GET /healthz` на `LISTEN_ADDR` без `curl`/`wget` внутри distroless). Если в UI
+   Coolify переопределяется команда контейнерного healthcheck, указывать `["/tinvest-mcp", "-healthcheck"]`,
+   а не `curl` (в distroless нет шелла и `curl`). Сам HTTP-эндпоинт `GET /healthz` на порту `8080`
+   сознательно не аутентифицирован и отдаёт только `{"status":"ok","version":"..."}`.
 6. **Kill switch**: `touch /data/killswitch` — торговля отключается немедленно, чтение
    продолжает работать. Выполнять из терминала **хоста**, а не самого контейнера —
    `docker exec` в distroless-образ не даст шелл. Путь на хосте — тот, что указан в

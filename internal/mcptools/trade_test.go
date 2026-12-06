@@ -40,6 +40,8 @@ func tradeDepsWithEnv(t *testing.T, f *tinvesttest.Fake, overrides map[string]st
 		"ALLOWED_TRADE_ACCOUNT_ID": "acc-exp",
 		"INSTRUMENT_WHITELIST":     "uid-sber,uid-ofz",
 		"KILL_SWITCH_FILE":         filepath.Join(dir, "ks"),
+		"CACHE_DIR":                dir,
+		"AUDIT_LOG_FILE":           filepath.Join(dir, "audit.jsonl"),
 		"MAX_ORDER_RUB":            "10000",
 		"MAX_POSITION_SHARE":       "0.9",
 		"MAX_ORDERS_PER_DAY":       "10",

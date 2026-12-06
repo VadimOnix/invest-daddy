@@ -8,6 +8,7 @@ User=tinvest
 Group=tinvest
 EnvironmentFile=/etc/tinvest-mcp.env
 ExecStart=/usr/local/bin/tinvest-mcp
+ExecReload=/bin/kill -HUP $MAINPID
 WorkingDirectory=/var/lib/tinvest-mcp
 # StateDirectory: systemd создаёт /var/lib/tinvest-mcp (chown tinvest:tinvest)
 # до ExecStart — вручную каталог создавать не нужно.

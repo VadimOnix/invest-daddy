@@ -17,18 +17,23 @@ MCP-эндпоинт: `http://127.0.0.1:8080/mcp`, заголовок `Authoriza
 ## Инструменты
 
 Чтение (RO-токен): `list_accounts`, `get_portfolio`, `get_positions`, `get_operations`,
-`get_last_prices`, `get_bond_details`.
+`get_last_prices` (с `price_rub` для облигаций), `get_order_book` (биржевой стакан),
+`get_bond_details`, `search_instruments` (поиск по кэшу: `uid`, лотность, шаг цены,
+признак whitelist), `get_trading_status` (текущий режим, лимиты и остаток на день).
 
-Торговля (TRADE-токен, только `ALLOWED_TRADE_ACCOUNT_ID`): `post_limit_order`
+Торговля (`ALLOWED_TRADE_ACCOUNT_ID`): `post_limit_order`
 (только лимитные заявки; `lots` — лоты, не штуки; `idempotency_key` возвращается и
 переиспользуется при ретрае), `cancel_order`, `get_orders`, `get_order_state`.
 
 ## Риск-лимиты (серверные, обойти нельзя)
 
-`MAX_ORDER_RUB`, `MAX_POSITION_SHARE`, `MAX_ORDERS_PER_DAY`, `MAX_TURNOVER_PER_DAY`,
-`INSTRUMENT_WHITELIST` (пусто = торговля запрещена), запрет шортов и маржи, только
-RUB-инструменты, идемпотентные заявки, дневные счётчики переживают рестарт.
-Аудит: `AUDIT_LOG_FILE` (JSONL, каждая проверка и заявка).
+`MAX_ORDER_RUB` (включая НКД облигаций), `MAX_POSITION_SHARE` (с учётом уже открытых
+BUY-лимиток в стакане), `MAX_ORDERS_PER_DAY`, `MAX_TURNOVER_PER_DAY`, `COMMISSION_BPS`
+(буфер комиссии на покупку, по умолчанию `30` = 0.30%), проверка кратности цены шагу
+`min_price_increment`, `INSTRUMENT_WHITELIST` (пусто = торговля запрещена), запрет
+шортов и маржи, только RUB-инструменты (включая проверку валюты номинала бондов),
+идемпотентные заявки, дневные счётчики переживают рестарт.
+Аудит: `AUDIT_LOG_FILE` (JSONL с `fsync`, каждая проверка и заявка).
 
 Kill switch: `touch $KILL_SWITCH_FILE` — торговля мгновенно отключается, чтение
 продолжает работать. Отказ записи аудита тоже блокирует торговлю (fail-closed).
@@ -38,10 +43,12 @@ Kill switch: `touch $KILL_SWITCH_FILE` — торговля мгновенно �
 0. **Песочница**: `TINVEST_SANDBOX=true`, `TINVEST_TOKEN_SANDBOX`;
    `go run ./cmd/sandbox-bootstrap` создаёт счёт и зачисляет 100 000 ₽;
    `scripts/sandbox_smoke.sh` гоняет полный цикл.
-1. **Боевой счёт, только чтение**: `TRADING_ENABLED=false`.
-2. **Paper-режим**: решения логируются, не исполняются.
-3. **Живая торговля**: `MAX_ORDER_RUB` 5000–10000. Размер заявки не увеличивать
-   по итогам серии удачных сделок.
+1. **Боевой счёт, только чтение**: `TRADING_ENABLED=false`, `PAPER_TRADING=false`.
+2. **Paper-режим**: `PAPER_TRADING=true`, `TRADING_ENABLED=false` (достаточно
+   `TINVEST_TOKEN_RO` и `ALLOWED_TRADE_ACCOUNT_ID`) — реальный снапшот, все лимиты,
+   счётчики и запись `order_paper` в `audit.jsonl` без вызова брокера.
+3. **Живая торговля**: `TRADING_ENABLED=true`, `PAPER_TRADING=false`,
+   `MAX_ORDER_RUB` 5000–10000. Размер заявки не увеличивать по итогам серии удачных сделок.
 
 ## Деплой
 
@@ -68,9 +75,9 @@ Kill switch: `touch $KILL_SWITCH_FILE` — торговля мгновенно �
     AUDIT_LOG_FILE=/var/lib/tinvest-mcp/audit.jsonl
     KILL_SWITCH_FILE=/var/lib/tinvest-mcp/killswitch
 
-`AUDIT_LOG_FILE` — только дозапись (append-only); сервер сам его не ротирует
-и не бэкапит. Настроить `logrotate` (или аналог) и резервное копирование
-каталога отдельно.
+`AUDIT_LOG_FILE` — только дозапись (append-only); при ротации внешним `logrotate`
+послать процессу `SIGHUP` (`systemctl reload tinvest-mcp`), чтобы сервер атомарно
+переоткрыл `AUDIT_LOG_FILE` на новом inode. Резервное копирование каталога настроить отдельно.
 
 Опционально: `TINVEST_APP_NAME` переопределяет имя приложения, которое сервер
 передаёт T-Invest API (по умолчанию `VadimOnix.invest-daddy`); трогать обычно не нужно.
