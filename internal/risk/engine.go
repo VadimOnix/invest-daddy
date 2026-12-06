@@ -12,6 +12,8 @@ import (
 
 	"github.com/VadimOnix/invest-daddy/internal/config"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
+	"github.com/VadimOnix/invest-daddy/internal/tinvest"
+	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
 )
 
 var (
@@ -193,6 +195,9 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 	if !strings.EqualFold(inst.Currency, "rub") {
 		return 0, fmt.Errorf("%w: %s is %s", ErrUnsupportedCurrency, inst.Ticker, inst.Currency)
 	}
+	if inst.NominalCurrency != "" && !strings.EqualFold(inst.NominalCurrency, "rub") {
+		return 0, fmt.Errorf("%w: %s nominal currency is %s", ErrUnsupportedCurrency, inst.Ticker, inst.NominalCurrency)
+	}
 	if !instrumentTypes[inst.Type] {
 		return 0, fmt.Errorf("%w: instrument type %q not tradable", ErrNotWhitelisted, inst.Type)
 	}
@@ -202,10 +207,23 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 	if in.Lots <= 0 {
 		return 0, fmt.Errorf("%w: lots must be positive, got %d", ErrInvalidOrder, in.Lots)
 	}
-	if !(in.Price > 0) || math.IsInf(in.Price, 0) {
+	if !(in.Price > 0) || math.IsInf(in.Price, 0) || in.Price > 1e9 {
 		// !(price > 0) уже ловит <=0 и NaN (любое сравнение с NaN — false);
-		// IsInf нужен отдельно, потому что +Inf > 0 истинно.
-		return 0, fmt.Errorf("%w: price must be a positive finite number, got %v", ErrInvalidOrder, in.Price)
+		// IsInf и потолок 1e9 защищают от переполнения int64 в наносах.
+		return 0, fmt.Errorf("%w: price must be a positive finite number <= 1e9, got %v", ErrInvalidOrder, in.Price)
+	}
+	if math.IsNaN(inst.MinPriceIncrement) || math.IsInf(inst.MinPriceIncrement, 0) || inst.MinPriceIncrement < 0 {
+		return 0, fmt.Errorf("%w: invalid instrument min_price_increment %v", ErrInvalidOrder, inst.MinPriceIncrement)
+	}
+	if inst.MinPriceIncrement > 0 {
+		priceNanos, okP := quotationNanos(tinvest.FloatToQuotation(in.Price))
+		stepNanos, okS := quotationNanos(tinvest.FloatToQuotation(inst.MinPriceIncrement))
+		if !okP || !okS || stepNanos <= 0 || priceNanos%stepNanos != 0 {
+			return 0, fmt.Errorf("%w: price %v is not a multiple of min_price_increment %v", ErrInvalidOrder, in.Price, inst.MinPriceIncrement)
+		}
+	}
+	if math.IsNaN(inst.AciValue) || math.IsInf(inst.AciValue, 0) || inst.AciValue < 0 {
+		return 0, fmt.Errorf("%w: invalid instrument aci_value %v", ErrInvalidOrder, inst.AciValue)
 	}
 	if in.Direction != "buy" && in.Direction != "sell" {
 		return 0, fmt.Errorf("%w: direction must be \"buy\" or \"sell\", got %q", ErrInvalidOrder, in.Direction)
@@ -218,14 +236,26 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 		return 0, fmt.Errorf("%w: have %d lots, selling %d", ErrShortForbidden, snap.PositionLots[inst.UID], in.Lots)
 	}
 
-	sum := float64(in.Lots) * float64(inst.Lot) * in.Price
+	unitGross := in.Price
+	if inst.Type == "bond" {
+		unitGross += inst.AciValue
+	}
+	sum := float64(in.Lots) * float64(inst.Lot) * unitGross
+	if !(sum > 0) || math.IsInf(sum, 0) {
+		return 0, fmt.Errorf("%w: order sum is not a positive finite number (%v)", ErrInvalidOrder, sum)
+	}
 	if sum > e.cfg.MaxOrderRUB {
 		return 0, fmt.Errorf("%w: %.2f > %.2f", ErrOrderTooBig, sum, e.cfg.MaxOrderRUB)
 	}
 
 	if in.Direction == "buy" {
-		if snap.FreeRUB < sum {
-			return 0, fmt.Errorf("%w: free %.2f < %.2f", ErrInsufficientCash, snap.FreeRUB, sum)
+		feeRate := 0.0
+		if e.cfg.CommissionBps > 0 {
+			feeRate = e.cfg.CommissionBps / 10_000
+		}
+		requiredCash := sum * (1 + feeRate)
+		if math.IsNaN(requiredCash) || math.IsInf(requiredCash, 0) || snap.FreeRUB < requiredCash {
+			return 0, fmt.Errorf("%w: free %.2f < %.2f (order %.2f + commission %.2f%%)", ErrInsufficientCash, snap.FreeRUB, requiredCash, sum, feeRate*100)
 		}
 		// Покупка меняет СОСТАВ портфеля, а не его итог: рубли конвертируются
 		// в бумаги, TotalRUB не меняется этой сделкой. Знаменатель — текущий
@@ -242,6 +272,17 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 		}
 	}
 	return sum, nil
+}
+
+func quotationNanos(q *investapi.Quotation) (int64, bool) {
+	if q == nil {
+		return 0, false
+	}
+	u := q.GetUnits()
+	if u > 9_000_000_000 || u < -9_000_000_000 {
+		return 0, false
+	}
+	return u*1_000_000_000 + int64(q.GetNano()), true
 }
 
 // AuditPosted фиксирует в аудит-логе факт успешной постановки заявки

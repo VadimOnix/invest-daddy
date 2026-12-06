@@ -112,30 +112,23 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 	if err != nil {
 		return risk.Snapshot{}, fmt.Errorf("get portfolio: %w", err)
 	}
-	// total_amount_portfolio — авторитетное значение из API; сумма по классам —
-	// запасной вариант на случай, если поле не заполнено (нулевое значение).
-	// Тот же приоритет, что и в GetPortfolio read-инструменте.
-	if v := tinvest.MoneyToFloat(pf.GetTotalAmountPortfolio()); v != 0 {
-		snap.TotalRUB = v
-	} else {
-		for _, m := range []*investapi.MoneyValue{
-			pf.GetTotalAmountShares(), pf.GetTotalAmountBonds(), pf.GetTotalAmountEtf(),
-			pf.GetTotalAmountCurrencies(), pf.GetTotalAmountFutures(), pf.GetTotalAmountOptions(),
-			pf.GetTotalAmountSp(),
-		} {
-			snap.TotalRUB += tinvest.MoneyToFloat(m)
-		}
-	}
+	var positionsSum float64
 	for _, p := range pf.GetPositions() {
 		qty := tinvest.QuotationToFloat(p.GetQuantity())
 		cur := tinvest.MoneyToFloat(p.GetCurrentPrice())
 		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd()) // nil-safe: 0 для не-облигаций
-		snap.PositionValueRUB[p.GetInstrumentUid()] = qty*cur + qty*nkd
+		val := qty*cur + qty*nkd
+		snap.PositionValueRUB[p.GetInstrumentUid()] = val
+		positionsSum += val
 	}
+	snap.TotalRUB = portfolioTotalRUB(pf, positionsSum)
 
 	pos, err := h.CL.Operations.GetPositions(h.roCtx(ctx), &investapi.PositionsRequest{AccountId: accountID})
 	if err != nil {
 		return risk.Snapshot{}, fmt.Errorf("get positions: %w", err)
+	}
+	if pos.GetLimitsLoadingInProgress() {
+		return risk.Snapshot{}, fmt.Errorf("broker positions limits loading in progress, retry shortly")
 	}
 	var blockedRUB float64
 	for _, m := range pos.GetMoney() {
@@ -158,6 +151,44 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 			continue // без известной лотности позицию в лоты не пересчитать — пропускаем, а не гадаем
 		}
 		snap.PositionLots[s.GetInstrumentUid()] = s.GetBalance() / int64(inst.Lot)
+	}
+
+	// Открытые BUY-заявки уже резервируют долю портфеля под инструмент, хотя ещё
+	// не попали в GetPortfolio.Positions. Без их учёта серия лимиток ниже рынка
+	// обходила бы MAX_POSITION_SHARE.
+	activeOrders, err := h.CL.Orders.GetOrders(h.roCtx(ctx), &investapi.GetOrdersRequest{AccountId: accountID})
+	if err != nil {
+		return risk.Snapshot{}, fmt.Errorf("get active orders: %w", err)
+	}
+	for _, o := range activeOrders.GetOrders() {
+		if o.GetDirection() != investapi.OrderDirection_ORDER_DIRECTION_BUY {
+			continue
+		}
+		switch o.GetExecutionReportStatus() {
+		case investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_FILL,
+			investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_REJECTED,
+			investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_CANCELLED:
+			continue
+		}
+		remLots := o.GetLotsRequested() - o.GetLotsExecuted()
+		if remLots <= 0 {
+			continue
+		}
+		var exposure float64
+		if initTotal := tinvest.MoneyToFloat(o.GetInitialOrderPrice()); initTotal > 0 && o.GetLotsRequested() > 0 {
+			exposure = initTotal * (float64(remLots) / float64(o.GetLotsRequested()))
+		} else {
+			oi, ok := h.Cache.Resolve(o.GetInstrumentUid())
+			if !ok || oi.Lot <= 0 {
+				return risk.Snapshot{}, fmt.Errorf("cannot resolve lot size for active buy order %s (%s)", o.GetOrderId(), o.GetInstrumentUid())
+			}
+			secPrice := tinvest.MoneyToFloat(o.GetInitialSecurityPrice())
+			if oi.Type == "bond" {
+				secPrice += oi.AciValue
+			}
+			exposure = float64(remLots) * float64(oi.Lot) * secPrice
+		}
+		snap.PositionValueRUB[o.GetInstrumentUid()] += exposure
 	}
 	return snap, nil
 }
@@ -220,6 +251,21 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 	if !ok {
 		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: instrument %q not found", risk.ErrInvalidOrder, in.InstrumentID)
 	}
+	if inst.Type == "bond" {
+		// Освежаем НКД и валюту номинала напрямую у брокера (суточный кэш мог
+		// быть собран вчера до смены расчётной даты купона).
+		bondResp, err := h.CL.Instruments.BondBy(h.roCtx(ctx), &investapi.InstrumentRequest{
+			IdType: investapi.InstrumentIdType_INSTRUMENT_ID_TYPE_UID, Id: inst.UID,
+		})
+		if err != nil {
+			return nil, PostLimitOrderOut{}, fmt.Errorf("fetch bond details: %w", err)
+		}
+		if b := bondResp.GetInstrument(); b != nil {
+			inst.Nominal = tinvest.MoneyToFloat(b.GetNominal())
+			inst.NominalCurrency = b.GetNominal().GetCurrency()
+			inst.AciValue = tinvest.MoneyToFloat(b.GetAciValue())
+		}
+	}
 
 	// Сериализация снапшота и отправки заявки — см. doc-комментарий tradeMu.
 	tradeMu.Lock()
@@ -263,6 +309,10 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		_ = res.Release()
 		return nil, PostLimitOrderOut{}, fmt.Errorf("audit unavailable, order refused: %w", logErr)
 	}
+	if err := ctx.Err(); err != nil {
+		_ = res.Release()
+		return nil, PostLimitOrderOut{}, fmt.Errorf("context canceled before post order: %w", err)
+	}
 
 	resp, err := h.CL.Orders.PostOrder(h.tradeCtx(ctx), req)
 	if err != nil {
@@ -301,7 +351,8 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 	// брокера): это НЕ успех, хотя err == nil. Без этой проверки счётчики
 	// зафиксировали бы место под заявку, которой по факту нет, а аудит
 	// молча записал бы её как выставленную.
-	if resp.GetExecutionReportStatus() == investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_REJECTED {
+	if resp.GetExecutionReportStatus() == investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_REJECTED ||
+		(resp.GetExecutionReportStatus() == investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_CANCELLED && resp.GetLotsExecuted() == 0) {
 		_ = h.Risk.Audit().Log("order_error", map[string]any{
 			"idempotency_key": key, "account_id": in.AccountID, "instrument_id": inst.UID,
 			"status": resp.GetExecutionReportStatus().String(), "message": resp.GetMessage(),

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,9 @@ type Instrument struct {
 	Type              string  `json:"type"` // share|bond|etf|currency
 	Lot               int32   `json:"lot"`
 	MinPriceIncrement float64 `json:"min_price_increment"`
+	Nominal           float64 `json:"nominal,omitempty"`
+	NominalCurrency   string  `json:"nominal_currency,omitempty"`
+	AciValue          float64 `json:"aci_value,omitempty"`
 }
 
 type FetchFunc func(ctx context.Context) ([]Instrument, error)
@@ -200,7 +204,8 @@ func (c *Cache) index(list []Instrument, at time.Time) {
 	byTicker := make(map[string][]Instrument)
 	for _, in := range list {
 		byUID[in.UID] = in
-		byTicker[in.Ticker] = append(byTicker[in.Ticker], in)
+		key := strings.ToUpper(strings.TrimSpace(in.Ticker))
+		byTicker[key] = append(byTicker[key], in)
 	}
 	c.byUID = byUID
 	c.byTicker = byTicker
@@ -208,14 +213,14 @@ func (c *Cache) index(list []Instrument, at time.Time) {
 	c.loaded = true
 }
 
-// Resolve — по uid, затем по уникальному тикеру.
+// Resolve — по uid, затем по уникальному тикеру (без учёта регистра).
 func (c *Cache) Resolve(idOrTicker string) (Instrument, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if in, ok := c.byUID[idOrTicker]; ok {
 		return in, true
 	}
-	if list := c.byTicker[idOrTicker]; len(list) == 1 {
+	if list := c.byTicker[strings.ToUpper(strings.TrimSpace(idOrTicker))]; len(list) == 1 {
 		return list[0], true
 	}
 	return Instrument{}, false
@@ -242,9 +247,15 @@ func FetchAll(cl *tinvest.Clients, token func() string) FetchFunc {
 			return nil, err
 		}
 		for _, b := range bonds.GetInstruments() {
-			out = append(out, Instrument{UID: b.GetUid(), FIGI: b.GetFigi(), Ticker: b.GetTicker(),
+			out = append(out, Instrument{
+				UID: b.GetUid(), FIGI: b.GetFigi(), Ticker: b.GetTicker(),
 				ClassCode: b.GetClassCode(), Name: b.GetName(), Currency: b.GetCurrency(), Type: "bond",
-				Lot: b.GetLot(), MinPriceIncrement: tinvest.QuotationToFloat(b.GetMinPriceIncrement())})
+				Lot:               b.GetLot(),
+				MinPriceIncrement: tinvest.QuotationToFloat(b.GetMinPriceIncrement()),
+				Nominal:           tinvest.MoneyToFloat(b.GetNominal()),
+				NominalCurrency:   b.GetNominal().GetCurrency(),
+				AciValue:          tinvest.MoneyToFloat(b.GetAciValue()),
+			})
 		}
 		etfs, err := cl.Instruments.Etfs(ctx, req)
 		if err != nil {

@@ -31,6 +31,7 @@ type Config struct {
 	MaxPositionShare  float64
 	MaxOrdersPerDay   int
 	MaxTurnoverPerDay float64
+	CommissionBps     float64
 
 	CacheDir     string
 	AuditLogFile string
@@ -89,6 +90,9 @@ func Load(getenv func(string) string) (*Config, error) {
 	if c.MaxOrdersPerDay, err = strconv.Atoi(get("MAX_ORDERS_PER_DAY", "10")); err != nil {
 		return nil, fmt.Errorf("MAX_ORDERS_PER_DAY: %w", err)
 	}
+	if c.CommissionBps, err = parseFloat(get("COMMISSION_BPS", "30"), "COMMISSION_BPS"); err != nil {
+		return nil, err
+	}
 
 	if c.MaxOrderRUB <= 0 {
 		return nil, fmt.Errorf("MAX_ORDER_RUB must be > 0, got %v", c.MaxOrderRUB)
@@ -101,6 +105,9 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 	if c.MaxPositionShare <= 0 || c.MaxPositionShare > 1 {
 		return nil, fmt.Errorf("MAX_POSITION_SHARE must be in (0, 1], got %v", c.MaxPositionShare)
+	}
+	if c.CommissionBps < 0 || c.CommissionBps > 1000 {
+		return nil, fmt.Errorf("COMMISSION_BPS must be in [0, 1000], got %v", c.CommissionBps)
 	}
 
 	if len(c.MCPSecret) < 32 {
@@ -163,8 +170,15 @@ func (c *Config) TradeToken() string {
 }
 
 func (c *Config) InWhitelist(idOrTicker string) bool {
-	_, ok := c.Whitelist[idOrTicker]
-	return ok
+	if _, ok := c.Whitelist[idOrTicker]; ok {
+		return true
+	}
+	for k := range c.Whitelist {
+		if strings.EqualFold(k, idOrTicker) {
+			return true
+		}
+	}
+	return false
 }
 
 // TradingAllowed — динамические условия (вызывается на каждый торговый запрос).

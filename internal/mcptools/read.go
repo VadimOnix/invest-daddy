@@ -17,6 +17,26 @@ func (h *Handlers) roCtx(ctx context.Context) context.Context {
 	return tinvest.WithToken(ctx, h.Cfg.ReadToken())
 }
 
+// portfolioTotalRUB вычисляет общую стоимость портфеля в рублях с трёхуровневым
+// фолбэком (общий для GetPortfolio и buildSnapshot, включая «Смарт-счёт»).
+func portfolioTotalRUB(pf *investapi.PortfolioResponse, positionsSum float64) float64 {
+	if v := tinvest.MoneyToFloat(pf.GetTotalAmountPortfolio()); v != 0 {
+		return v
+	}
+	var classSum float64
+	for _, m := range []*investapi.MoneyValue{
+		pf.GetTotalAmountShares(), pf.GetTotalAmountBonds(), pf.GetTotalAmountEtf(),
+		pf.GetTotalAmountCurrencies(), pf.GetTotalAmountFutures(), pf.GetTotalAmountOptions(),
+		pf.GetTotalAmountSp(),
+	} {
+		classSum += tinvest.MoneyToFloat(m)
+	}
+	if classSum != 0 {
+		return classSum
+	}
+	return positionsSum
+}
+
 type AccountOut struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
@@ -120,16 +140,7 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 	// total_amount_portfolio, ни один из семи total_amount_<class>, хотя
 	// позиции держат реальную стоимость), третий запасной вариант — сумма
 	// стоимостей позиций.
-	if v := tinvest.MoneyToFloat(resp.GetTotalAmountPortfolio()); v != 0 {
-		out.TotalRUB = v
-	} else {
-		for _, m := range classes {
-			out.TotalRUB += tinvest.MoneyToFloat(m)
-		}
-		if out.TotalRUB == 0 {
-			out.TotalRUB = positionsSum
-		}
-	}
+	out.TotalRUB = portfolioTotalRUB(resp, positionsSum)
 	for name, m := range classes {
 		v := tinvest.MoneyToFloat(m)
 		if v == 0 {
