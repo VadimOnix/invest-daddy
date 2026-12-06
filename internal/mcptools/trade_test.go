@@ -981,3 +981,98 @@ func TestPaperTradingSimulatesOrderWithoutCallingBroker(t *testing.T) {
 		t.Errorf("GetOrders without trade token must use RO token, got %q", f.Auth())
 	}
 }
+
+func TestCancelOrderBlockedWhenDisabledOrKillSwitchAndValidatesOrderID(t *testing.T) {
+	f := tradeFake(t)
+	f.CancelOrderFunc = func(context.Context, *investapi.CancelOrderRequest) (*investapi.CancelOrderResponse, error) {
+		return &investapi.CancelOrderResponse{}, nil
+	}
+
+	// 1. В режиме disabled (TRADING_ENABLED=false, PAPER_TRADING=false) отмена запрещена даже при наличии ALLOWED_TRADE_ACCOUNT_ID.
+	hDisabled, _, _ := tradeDepsWithEnv(t, f, map[string]string{"TRADING_ENABLED": "false"})
+	if _, _, err := hDisabled.CancelOrder(context.Background(), nil, CancelOrderIn{AccountID: "acc-exp", OrderID: "ord-1"}); !errors.Is(err, risk.ErrTradingDisabled) {
+		t.Fatalf("CancelOrder in disabled mode must return ErrTradingDisabled, got %v", err)
+	}
+	if f.CallCount("CancelOrder") != 0 {
+		t.Errorf("CancelOrder RPC must not be called when trading is disabled, got %d", f.CallCount("CancelOrder"))
+	}
+
+	// 2. Пустой OrderID отклоняется локально до аудита и брокера.
+	hLive, cfgLive, _ := tradeDeps(t, f)
+	if _, _, err := hLive.CancelOrder(context.Background(), nil, CancelOrderIn{AccountID: "acc-exp", OrderID: "   "}); !errors.Is(err, risk.ErrInvalidOrder) {
+		t.Fatalf("empty OrderID must return ErrInvalidOrder, got %v", err)
+	}
+
+	// 3. Активный KILL_SWITCH_FILE блокирует и CancelOrder.
+	_ = os.WriteFile(cfgLive.KillSwitchFile, nil, 0o600)
+	if _, _, err := hLive.CancelOrder(context.Background(), nil, CancelOrderIn{AccountID: "acc-exp", OrderID: "ord-1"}); !errors.Is(err, risk.ErrTradingDisabled) {
+		t.Fatalf("CancelOrder with active kill switch must return ErrTradingDisabled, got %v", err)
+	}
+	if f.CallCount("CancelOrder") != 0 {
+		t.Errorf("CancelOrder RPC must not be called under kill switch, got %d", f.CallCount("CancelOrder"))
+	}
+}
+
+func TestGetOrdersAlwaysUsesReadTokenAndSnapshotFiltersForeignAndZeroPriceOrders(t *testing.T) {
+	f := tradeFake(t)
+	ordersAuth := &authCapture{}
+	f.GetOrdersFunc = func(ctx context.Context, r *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
+		ordersAuth.capture(ctx)
+		return &investapi.GetOrdersResponse{}, nil
+	}
+	h, _, _ := tradeDeps(t, f) // в live-режиме заданы и RO, и TRADE токены
+
+	if _, _, err := h.GetOrders(context.Background(), nil, GetOrdersIn{AccountID: "acc-exp"}); err != nil {
+		t.Fatal(err)
+	}
+	if ordersAuth.get() != "Bearer ro" {
+		t.Errorf("GetOrders must always use least-privilege RO token, got %q", ordersAuth.get())
+	}
+
+	// Активная BUY-заявка с нулевой ценой (рыночная/bestprice) в стакане — fail-closed при сборке снапшота.
+	f.GetOrdersFunc = func(ctx context.Context, r *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
+		return &investapi.GetOrdersResponse{Orders: []*investapi.OrderState{{
+			OrderId:               "mkt-1",
+			InstrumentUid:         "uid-sber",
+			Direction:             investapi.OrderDirection_ORDER_DIRECTION_BUY,
+			ExecutionReportStatus: investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_NEW,
+			LotsRequested:         1,
+		}}}, nil
+	}
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err == nil {
+		t.Fatal("open buy order with zero price must fail closed in buildSnapshot")
+	}
+}
+
+func TestPaperTradingTracksVirtualCashAndPositionShareAcrossOrders(t *testing.T) {
+	f := tradeFake(t)
+	f.GetPortfolioFunc = func(_ context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+		return &investapi.PortfolioResponse{
+			TotalAmountPortfolio:  money("rub", 100000),
+			TotalAmountCurrencies: money("rub", 100000),
+		}, nil
+	}
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{
+		"TRADING_ENABLED":     "false",
+		"PAPER_TRADING":       "true",
+		"TINVEST_TOKEN_TRADE": "",
+		"MAX_POSITION_SHARE":  "0.08", // максимум 8 000 ₽ в SBER
+	})
+
+	// 1-я paper-покупка на 5 000 ₽ (5% <= 8%) проходит.
+	_, out1, err := h.PostLimitOrder(context.Background(), nil, buyIn())
+	if err != nil {
+		t.Fatalf("first paper buy must pass: %v", err)
+	}
+	// 2-я paper-покупка ещё на 5 000 ₽ должна увидеть виртуальную открытую заявку (5 000 + 5 000 = 10% > 8%)!
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); !errors.Is(err, risk.ErrPositionShare) {
+		t.Fatalf("second paper buy must hit ErrPositionShare via virtual paper state, got %v", err)
+	}
+	// После отмены первой paper-заявки лимит позиции снова свободен!
+	if _, _, err := h.CancelOrder(context.Background(), nil, CancelOrderIn{AccountID: "acc-exp", OrderID: out1.OrderID}); err != nil {
+		t.Fatalf("paper cancel must succeed: %v", err)
+	}
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err != nil {
+		t.Fatalf("paper buy after cancelling previous paper order must pass: %v", err)
+	}
+}

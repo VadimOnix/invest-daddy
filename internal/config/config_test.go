@@ -277,3 +277,35 @@ func TestPaperTradingConfig(t *testing.T) {
 		t.Error("TRADING_ENABLED and PAPER_TRADING together must fail as mutually exclusive")
 	}
 }
+
+func TestConfigRejectsNaNAndInfFloatsAndHidesKillSwitchPath(t *testing.T) {
+	for _, field := range []string{"MAX_ORDER_RUB", "MAX_POSITION_SHARE", "MAX_TURNOVER_PER_DAY", "COMMISSION_BPS"} {
+		for _, bad := range []string{"NaN", "nan", "Inf", "+Inf", "-Inf", "Infinity"} {
+			m := valid()
+			m[field] = bad
+			if _, err := Load(env(m)); err == nil {
+				t.Errorf("%s=%q must be rejected by config.Load", field, bad)
+			}
+		}
+	}
+
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "secret-internal-path-ks")
+	_ = os.WriteFile(secretPath, nil, 0o600)
+	m := valid()
+	m["PAPER_TRADING"] = "true"
+	m["ALLOWED_TRADE_ACCOUNT_ID"] = "acc-1"
+	m["INSTRUMENT_WHITELIST"] = "SBER"
+	m["KILL_SWITCH_FILE"] = secretPath
+	c, err := Load(env(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, reason := c.TradingAllowed()
+	if ok || !strings.Contains(reason, "kill switch") {
+		t.Fatalf("expected kill switch block, got ok=%v reason=%q", ok, reason)
+	}
+	if strings.Contains(reason, secretPath) {
+		t.Errorf("TradingAllowed reason must not leak filesystem path %q: got %q", secretPath, reason)
+	}
+}

@@ -132,3 +132,34 @@ func TestNewCounterStoreMissingFileIsFreshZero(t *testing.T) {
 		t.Errorf("fresh store must be zero: %d/%v", orders, turnover)
 	}
 }
+
+func TestCounterStoreRejectsNegativeCorruptValuesAndClearsFloatDust(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "counters.json")
+	if err := os.WriteFile(path, []byte(`{"date":"2026-08-06","orders":-5,"turnover":100}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCounterStore(path); err == nil {
+		t.Fatal("expected error for negative orders in counters file")
+	}
+	if err := os.WriteFile(path, []byte(`{"date":"2026-08-06","orders":1,"turnover":-100}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCounterStore(path); err == nil {
+		t.Fatal("expected error for negative turnover in counters file")
+	}
+
+	s := mustStore(t, filepath.Join(t.TempDir(), "clean.json"))
+	// 0.1 + 0.2 - 0.3 в IEEE-754 оставляет ~5.55e-17, если не обнулять при Orders==0.
+	if err := s.Reserve("2026-08-06", 0.1, 10, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reserve("2026-08-06", 0.2, 10, 10); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Release("2026-08-06", 0.15)
+	_ = s.Release("2026-08-06", 0.15)
+	orders, turnover := s.Get("2026-08-06")
+	if orders != 0 || turnover != 0 {
+		t.Errorf("when orders reaches 0, turnover must be exact 0 (no float dust), got orders=%d turnover=%g", orders, turnover)
+	}
+}

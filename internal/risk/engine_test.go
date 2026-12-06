@@ -472,3 +472,75 @@ func TestBuyChecksCommissionBuffer(t *testing.T) {
 		t.Fatalf("want ErrInsufficientCash when FreeRUB lacks commission buffer, got %v", err)
 	}
 }
+
+func TestBondTickSizeInPercentOfNominalAndSubNanoPriceAndCurrencyType(t *testing.T) {
+	cfg := testConfig(t)
+	e := testEngine(t, cfg)
+
+	// Амортизированная облигация: Nominal = 250 ₽, MinPriceIncrement = 0.01 (% номинала)
+	// => рублёвый шаг = 0.01 / 100 * 250 = 0.025 ₽.
+	amortBond := instruments.Instrument{
+		UID: "uid-ofz", Ticker: "SU26238", Lot: 1, Currency: "rub", Type: "bond",
+		Nominal: 250, NominalCurrency: "rub", MinPriceIncrement: 0.01,
+		AciValue: 5, AciCurrency: "rub",
+	}
+	// 246.275 ₽ = 98.51% от 250 ₽ (кратно 0.025 ₽) — обязано пройти!
+	okIn := OrderIntent{AccountID: "acc-exp", InstrumentID: "uid-ofz", Lots: 1, Price: 246.275, Direction: "buy"}
+	if _, err := e.CheckOrder(okIn, amortBond, snap()); err != nil {
+		t.Fatalf("valid bond price 246.275 (98.51%% of 250) must pass, got %v", err)
+	}
+
+	// Стандартная ОФЗ: Nominal = 1000 ₽, MinPriceIncrement = 0.01 (%) => рублёвый шаг 0.10 ₽.
+	// Цена 985.01 ₽ НЕ кратна 0.10 ₽ — обязана отклоняться!
+	stdBond := amortBond
+	stdBond.Nominal = 1000
+	badBondIn := OrderIntent{AccountID: "acc-exp", InstrumentID: "uid-ofz", Lots: 1, Price: 985.01, Direction: "buy"}
+	if _, err := testEngine(t, testConfig(t)).CheckOrder(badBondIn, stdBond, snap()); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatalf("985.01 RUB must be rejected when bond step is 0.01%% of 1000 (=0.10 RUB), got %v", err)
+	}
+
+	// Облигация без известного положительного Nominal или с пустой NominalCurrency — fail-closed.
+	noNom := stdBond
+	noNom.NominalCurrency = ""
+	if _, err := testEngine(t, testConfig(t)).CheckOrder(OrderIntent{AccountID: "acc-exp", InstrumentID: "uid-ofz", Lots: 1, Price: 985.10, Direction: "buy"}, noNom, snap()); err == nil {
+		t.Fatal("bond with empty NominalCurrency must fail closed")
+	}
+
+	// Облигация с валютным НКД — fail-closed.
+	fxAci := stdBond
+	fxAci.AciCurrency = "usd"
+	if _, err := testEngine(t, testConfig(t)).CheckOrder(OrderIntent{AccountID: "acc-exp", InstrumentID: "uid-ofz", Lots: 1, Price: 985.10, Direction: "buy"}, fxAci, snap()); !errors.Is(err, ErrUnsupportedCurrency) {
+		t.Fatalf("bond with non-RUB ACI currency must fail with ErrUnsupportedCurrency, got %v", err)
+	}
+
+	// Суб-наносовая цена (4e-10 округляется к Quotation{0,0}) — обязана отклоняться!
+	subNano := intent()
+	subNano.Price = 4e-10
+	if _, err := testEngine(t, testConfig(t)).CheckOrder(subNano, sber, snap()); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatalf("sub-nano price rounding to zero Quotation must be rejected, got %v", err)
+	}
+
+	// Тип "currency" запрещён для торговли (остатки в Money, номинал кратности не поддержан).
+	cfgCur := testConfig(t)
+	cfgCur.Whitelist["uid-cny"] = struct{}{}
+	cny := instruments.Instrument{UID: "uid-cny", Ticker: "CNYRUB_TOM", Lot: 1000, Currency: "rub", Type: "currency"}
+	if _, err := testEngine(t, cfgCur).CheckOrder(OrderIntent{AccountID: "acc-exp", InstrumentID: "uid-cny", Lots: 1, Price: 13, Direction: "buy"}, cny, snap()); !errors.Is(err, ErrNotWhitelisted) {
+		t.Fatalf("currency instrument type must be rejected as non-tradable, got %v", err)
+	}
+
+	// FreeRUB = NaN в снапшоте не должен проходить проверку кэша.
+	nanSnap := snap()
+	nanSnap.FreeRUB = math.NaN()
+	if _, err := testEngine(t, testConfig(t)).CheckOrder(intent(), sber, nanSnap); !errors.Is(err, ErrInsufficientCash) {
+		t.Fatalf("NaN FreeRUB must fail closed with ErrInsufficientCash, got %v", err)
+	}
+
+	// Отрицательная текущая позиция (ручной шорт) не должна уменьшать расчётную долю покупки.
+	negPosCfg := testConfig(t)
+	negPosCfg.MaxPositionShare = 0.04 // покупка 5000 / 100000 = 0.05 > 0.04
+	negSnap := snap()
+	negSnap.PositionValueRUB["uid-sber"] = -10000 // без зажима (-10000+5000)/100000 = -0.05 <= 0.04!
+	if _, err := testEngine(t, negPosCfg).CheckOrder(intent(), sber, negSnap); !errors.Is(err, ErrPositionShare) {
+		t.Fatalf("negative existing position must be clamped to 0 for buy share check, got %v", err)
+	}
+}
