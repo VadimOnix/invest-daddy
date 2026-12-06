@@ -240,7 +240,7 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 	if inst.MinPriceIncrement > 0 {
 		stepNanos, okS := stepInRubNanos(inst)
 		if !okS || stepNanos <= 0 || priceNanos%stepNanos != 0 {
-			return 0, fmt.Errorf("%w: price %v is not a multiple of price step (%v)", ErrInvalidOrder, in.Price, inst.MinPriceIncrement)
+			return 0, fmt.Errorf("%w: price %v RUB is not a multiple of price step %v RUB", ErrInvalidOrder, in.Price, float64(stepNanos)/1e9)
 		}
 	}
 	if math.IsNaN(inst.AciValue) || math.IsInf(inst.AciValue, 0) || inst.AciValue < 0 {

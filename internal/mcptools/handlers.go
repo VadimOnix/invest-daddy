@@ -29,8 +29,9 @@ type Handlers struct {
 	tradeOnce sync.Once
 	tradeSem  chan struct{}
 
-	paperMu     sync.RWMutex
-	paperOrders map[string]paperOrder
+	paperMu       sync.RWMutex
+	paperOrders   map[string]paperOrder
+	paperSeenKeys map[string]struct{}
 }
 
 // lockTrade сериализует путь "снапшот → риск-проверка → отправка брокеру →

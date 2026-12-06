@@ -6,7 +6,14 @@
 # Сервер должен уже слушать LISTEN_ADDR (по умолчанию 127.0.0.1:8080).
 set -euo pipefail
 
-URL="http://${LISTEN_ADDR:-127.0.0.1:8080}/mcp"
+RAW_ADDR="${LISTEN_ADDR:-127.0.0.1:8080}"
+case "$RAW_ADDR" in
+  :*)           CONNECT_ADDR="127.0.0.1${RAW_ADDR}" ;;
+  0.0.0.0:*)    CONNECT_ADDR="127.0.0.1:${RAW_ADDR#0.0.0.0:}" ;;
+  \[::\]:*)     CONNECT_ADDR="[::1]:${RAW_ADDR#\[::\]:}" ;;
+  *)            CONNECT_ADDR="$RAW_ADDR" ;;
+esac
+URL="http://${CONNECT_ADDR}/mcp"
 AUTH="Authorization: Bearer ${MCP_SECRET}"
 CT="Content-Type: application/json"
 ACCEPT="Accept: application/json, text/event-stream"

@@ -175,16 +175,19 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 		}
 		var exposure float64
 		initOrderPrice := o.GetInitialOrderPrice()
-		if initTotal := tinvest.MoneyToFloat(initOrderPrice); initTotal > 0 && o.GetLotsRequested() > 0 && isRUBOrEmpty(initOrderPrice.GetCurrency()) {
+		if initOrderPrice != nil && !isRUBOrEmpty(initOrderPrice.GetCurrency()) {
+			continue
+		}
+		if initTotal := tinvest.MoneyToFloat(initOrderPrice); initTotal > 0 && o.GetLotsRequested() > 0 {
 			exposure = initTotal * (float64(remLots) / float64(o.GetLotsRequested()))
 		} else {
-			oi, ok := h.Cache.Resolve(o.GetInstrumentUid())
-			if !ok || oi.Lot <= 0 {
-				return risk.Snapshot{}, fmt.Errorf("cannot resolve lot size for active buy order %s (%s)", o.GetOrderId(), o.GetInstrumentUid())
-			}
 			secPriceMV := o.GetInitialSecurityPrice()
 			if !isRUBOrEmpty(secPriceMV.GetCurrency()) {
 				continue
+			}
+			oi, ok := h.Cache.Resolve(o.GetInstrumentUid())
+			if !ok || oi.Lot <= 0 {
+				return risk.Snapshot{}, fmt.Errorf("cannot resolve lot size for active buy order %s (%s)", o.GetOrderId(), o.GetInstrumentUid())
 			}
 			secPrice := tinvest.MoneyToFloat(secPriceMV)
 			if !(secPrice > 0) || math.IsInf(secPrice, 0) {
@@ -375,6 +378,17 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 	// зарезервировала дневные счётчики, но вместо отправки брокеру пишется в
 	// аудит-лог как симуляция.
 	if h.Cfg.PaperTrading {
+		if err := ctx.Err(); err != nil {
+			_ = res.Release()
+			return nil, PostLimitOrderOut{}, fmt.Errorf("context canceled before paper order: %w", err)
+		}
+		h.paperMu.RLock()
+		_, dupKey := h.paperSeenKeys[key]
+		h.paperMu.RUnlock()
+		if dupKey {
+			_ = res.Release()
+			return nil, PostLimitOrderOut{}, status.Errorf(codes.AlreadyExists, "duplicate idempotency_key %q in paper mode", key)
+		}
 		if logErr := h.Risk.Audit().Log("order_paper", req); logErr != nil {
 			_ = res.Release()
 			return nil, PostLimitOrderOut{}, fmt.Errorf("audit unavailable, paper order refused: %w", logErr)
@@ -385,6 +399,10 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		if h.paperOrders == nil {
 			h.paperOrders = map[string]paperOrder{}
 		}
+		if h.paperSeenKeys == nil {
+			h.paperSeenKeys = map[string]struct{}{}
+		}
+		h.paperSeenKeys[key] = struct{}{}
 		h.paperOrders[paperID] = paperOrder{
 			out: OrderOut{
 				OrderID:       paperID,

@@ -562,34 +562,39 @@ type SearchInstrumentsOut struct {
 	Instruments []InstrumentInfoOut `json:"instruments"`
 }
 
+func (h *Handlers) isTradableWhitelisted(inst instruments.Instrument) bool {
+	if h.Cfg.InWhitelist(inst.UID) {
+		return true
+	}
+	return h.Cfg.InWhitelist(inst.Ticker) && !h.Cache.IsAmbiguousTicker(inst.Ticker)
+}
+
 func (h *Handlers) SearchInstruments(ctx context.Context, _ *mcp.CallToolRequest, in SearchInstrumentsIn) (*mcp.CallToolResult, SearchInstrumentsOut, error) {
 	if err := h.Cache.Ensure(ctx); err != nil {
 		return nil, SearchInstrumentsOut{}, fmt.Errorf("instrument cache unavailable: %w", err)
 	}
 	var filter func(instruments.Instrument) bool
 	if in.WhitelistedOnly {
-		filter = func(inst instruments.Instrument) bool {
-			return h.Cfg.InWhitelist(inst.UID) || h.Cfg.InWhitelist(inst.Ticker)
-		}
+		filter = h.isTradableWhitelisted
 	}
 	found := h.Cache.Search(in.Query, in.Type, filter, in.Limit)
 	out := SearchInstrumentsOut{Instruments: make([]InstrumentInfoOut, 0, len(found))}
 	for _, inst := range found {
 		out.Instruments = append(out.Instruments, InstrumentInfoOut{
-			UID:               inst.UID,
-			FIGI:              inst.FIGI,
-			Ticker:            inst.Ticker,
-			ClassCode:         inst.ClassCode,
-			Name:              inst.Name,
-			Type:              inst.Type,
-			Currency:          inst.Currency,
+			UID:                  inst.UID,
+			FIGI:                 inst.FIGI,
+			Ticker:               inst.Ticker,
+			ClassCode:            inst.ClassCode,
+			Name:                 inst.Name,
+			Type:                 inst.Type,
+			Currency:             inst.Currency,
 			Lot:                  inst.Lot,
 			MinPriceIncrement:    inst.MinPriceIncrement,
 			MinPriceIncrementRUB: minStepRUB(inst, true),
 			Nominal:              inst.Nominal,
-			NominalCurrency:   inst.NominalCurrency,
-			AciValue:          inst.AciValue,
-			Whitelisted:       h.Cfg.InWhitelist(inst.UID) || h.Cfg.InWhitelist(inst.Ticker),
+			NominalCurrency:      inst.NominalCurrency,
+			AciValue:             inst.AciValue,
+			Whitelisted:          h.isTradableWhitelisted(inst),
 		})
 	}
 	return nil, out, nil

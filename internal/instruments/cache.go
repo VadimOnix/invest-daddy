@@ -186,8 +186,10 @@ func (c *Cache) runFetch(done chan struct{}) {
 	}
 
 	c.mu.Lock()
-	c.fetchDone = nil
 	if err != nil {
+		if c.fetchDone == done {
+			c.fetchDone = nil
+		}
 		c.lastErr = fmt.Errorf("instruments fetch: %w", err)
 		c.lastFailedAt = time.Now()
 		close(done)
@@ -207,7 +209,9 @@ func (c *Cache) runFetch(done chan struct{}) {
 	_ = c.saveFile(list, now)
 
 	c.mu.Lock()
-	c.fetchDone = nil
+	if c.fetchDone == done {
+		c.fetchDone = nil
+	}
 	close(done)
 	c.mu.Unlock()
 }
