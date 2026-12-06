@@ -31,8 +31,8 @@ func testDeps(t *testing.T, f *tinvesttest.Fake) *Handlers {
 	cache := instruments.New(filepath.Join(t.TempDir(), "i.json"), 24*time.Hour,
 		func(context.Context) ([]instruments.Instrument, error) {
 			return []instruments.Instrument{
-				{UID: "uid-sber", Ticker: "SBER", Name: "Сбербанк", Lot: 10, Currency: "rub", Type: "share"},
-				{UID: "uid-ofz", Ticker: "SU26238", Name: "ОФЗ 26238", Lot: 1, Currency: "rub", Type: "bond"},
+				{UID: "uid-sber", Ticker: "SBER", Name: "Сбербанк", Lot: 10, Currency: "rub", Type: "share", MinPriceIncrement: 0.01},
+				{UID: "uid-ofz", Ticker: "SU26238", Name: "ОФЗ 26238", Lot: 1, Currency: "rub", Type: "bond", Nominal: 1000, NominalCurrency: "rub", MinPriceIncrement: 0.01},
 			}, nil
 		})
 	return &Handlers{Cfg: cfg, CL: tinvest.NewClients(conn), Cache: cache}
@@ -251,5 +251,40 @@ func TestGetPortfolioZeroTotalsFallsBackToPositions(t *testing.T) {
 	}
 	if len(out.Aggregates) != 0 {
 		t.Errorf("aggregates should stay empty when all class totals are zero: %+v", out.Aggregates)
+	}
+}
+
+func TestGetPortfolioNonRubPositionDoesNotPolluteValueRUB(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetPortfolioFunc: func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+			return &investapi.PortfolioResponse{
+				Positions: []*investapi.PortfolioPosition{
+					{
+						InstrumentUid:  "uid-sber",
+						InstrumentType: "share",
+						Quantity:       tinvest.FloatToQuotation(10),
+						CurrentPrice:   money("rub", 250),
+					},
+					{
+						InstrumentUid:  "uid-aapl",
+						InstrumentType: "share",
+						Quantity:       tinvest.FloatToQuotation(5),
+						CurrentPrice:   money("usd", 200),
+					},
+				},
+			}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetPortfolio(context.Background(), nil, GetPortfolioIn{AccountID: "acc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.TotalRUB != 2500 {
+		t.Errorf("TotalRUB must not mix USD as RUB: got %v, want 2500", out.TotalRUB)
+	}
+	usdPos := out.Positions[1]
+	if usdPos.Currency != "usd" || usdPos.Value != 1000 || usdPos.ValueRUB != 0 {
+		t.Errorf("unexpected USD position mapping: %+v", usdPos)
 	}
 }

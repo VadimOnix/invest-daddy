@@ -304,3 +304,125 @@ func TestGetBondDetailsCouponsError(t *testing.T) {
 		t.Errorf("want wrapped error containing %q, got %v", "get bond coupons", err)
 	}
 }
+
+func TestGetPositionsIncludesBlockedMoneyAndLot(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetPositionsFunc: func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+			return &investapi.PositionsResponse{
+				Money:                   []*investapi.MoneyValue{money("rub", 10000)},
+				Blocked:                 []*investapi.MoneyValue{money("rub", 2500)},
+				LimitsLoadingInProgress: true,
+				Securities:              []*investapi.PositionsSecurities{{InstrumentUid: "uid-sber", Balance: 300, Blocked: 10}},
+			}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetPositions(context.Background(), nil, GetPositionsIn{AccountID: "acc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.BlockedMoney["rub"] != 2500 || !out.LimitsLoadingInProgress {
+		t.Errorf("blocked_money / limits_loading: %+v", out)
+	}
+	if out.Securities[0].Lot != 10 {
+		t.Errorf("security lot: %+v", out.Securities[0])
+	}
+}
+
+func TestGetLastPricesAcceptsTickerAndComputesBondPriceRUB(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetLastPricesFunc: func(_ context.Context, r *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error) {
+			if len(r.GetInstrumentId()) != 1 || r.GetInstrumentId()[0] != "uid-ofz" {
+				t.Errorf("expected ticker resolved to uid-ofz, got %v", r.GetInstrumentId())
+			}
+			return &investapi.GetLastPricesResponse{LastPrices: []*investapi.LastPrice{{
+				InstrumentUid: "uid-ofz", Price: tinvest.FloatToQuotation(98.5),
+			}}}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetLastPrices(context.Background(), nil, GetLastPricesIn{InstrumentIDs: []string{"su26238"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Prices) != 1 || out.Prices[0].Price != 98.5 || out.Prices[0].PriceRUB != 985 {
+		t.Errorf("want Price=98.5 and PriceRUB=985, got %+v", out.Prices)
+	}
+}
+
+func TestGetOperationsEnrichesCurrencyAndInstrument(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetOpsByCursorFunc: func(_ context.Context, r *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error) {
+			return &investapi.GetOperationsByCursorResponse{
+				Items: []*investapi.OperationItem{
+					{
+						Id:            "op-usd",
+						Cursor:        "c-usd",
+						Type:          investapi.OperationType_OPERATION_TYPE_COUPON,
+						State:         investapi.OperationState_OPERATION_STATE_EXECUTED,
+						InstrumentUid: "uid-sber",
+						Description:   "Выплата купона",
+						Payment:       money("usd", 25.5),
+						Price:         money("usd", 25.5),
+						Commission:    money("usd", -0.5),
+						Quantity:      10,
+						Date:          timestamppb.New(time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)),
+					},
+				},
+			}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetOperations(context.Background(), nil, GetOperationsIn{
+		AccountID: "acc-1", From: "2026-08-01", To: "2026-08-06",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := out.Operations[0]
+	if op.Currency != "usd" || op.Payment != 25.5 || op.PaymentRUB != 0 {
+		t.Errorf("USD operation must not populate PaymentRUB: %+v", op)
+	}
+	if op.Ticker != "SBER" || op.InstrumentUID != "uid-sber" || op.Quantity != 10 || op.Price != 25.5 || op.Commission != -0.5 {
+		t.Errorf("operation enrichment missing: %+v", op)
+	}
+}
+
+func TestGetBondDetailsAcceptsTickerAndHandlesForeignNominal(t *testing.T) {
+	mat := time.Date(2030, 5, 15, 0, 0, 0, 0, time.UTC)
+	f := &tinvesttest.Fake{
+		BondByFunc: func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
+			if r.GetId() != "uid-ofz" {
+				t.Errorf("want resolved uid-ofz, got %q", r.GetId())
+			}
+			return &investapi.BondResponse{Instrument: &investapi.Bond{
+				Uid: "uid-ofz", Ticker: "SU26238", Name: "Замещающая USD",
+				Currency:     "rub",
+				Nominal:      money("usd", 1000),
+				AciValue:     money("usd", 12.5),
+				MaturityDate: timestamppb.New(mat),
+			}}, nil
+		},
+		GetBondCouponsFunc: func(_ context.Context, r *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error) {
+			return &investapi.GetBondCouponsResponse{Events: []*investapi.Coupon{{
+				CouponNumber: 1,
+				CouponDate:   timestamppb.New(time.Date(2027, 5, 15, 0, 0, 0, 0, time.UTC)),
+				PayOneBond:   money("usd", 40),
+			}}}, nil
+		},
+	}
+	h := testDeps(t, f)
+	_, out, err := h.GetBondDetails(context.Background(), nil, GetBondDetailsIn{InstrumentID: "SU26238"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Nominal != 1000 || out.NominalCurrency != "usd" || out.NominalRUB != 0 {
+		t.Errorf("foreign nominal bond must not populate NominalRUB: %+v", out)
+	}
+	if out.Aci != 12.5 || out.AciCurrency != "usd" || out.AciRUB != 0 {
+		t.Errorf("foreign ACI must not populate AciRUB: %+v", out)
+	}
+	if len(out.Coupons) != 1 || out.Coupons[0].PayOneBond != 40 || out.Coupons[0].Currency != "usd" || out.Coupons[0].PayOneBondRUB != 0 {
+		t.Errorf("foreign coupon must not populate PayOneBondRUB: %+v", out.Coupons)
+	}
+}
