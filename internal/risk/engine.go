@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strings"
 	"sync"
 	"time"
@@ -31,11 +32,11 @@ var (
 )
 
 // instrumentTypes — допустимые instruments.Instrument.Type для торговли.
-// Всё остальное (например, "futures") отклоняется как не прошедшее
-// инструментальный whitelist: тип — тоже часть допуска инструмента, не
-// экономический параметр заявки.
+// Валютные инструменты ("currency") исключены намеренно: их остатки хранятся в
+// Money, а не Securities, котировки зависят от кратности Nominal, и покупка FX
+// нарушала бы политику "только RUB-инструменты".
 var instrumentTypes = map[string]bool{
-	"share": true, "bond": true, "etf": true, "currency": true,
+	"share": true, "bond": true, "etf": true,
 }
 
 type OrderIntent struct {
@@ -203,11 +204,21 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 	if !strings.EqualFold(inst.Currency, "rub") {
 		return 0, fmt.Errorf("%w: %s is %s", ErrUnsupportedCurrency, inst.Ticker, inst.Currency)
 	}
-	if inst.NominalCurrency != "" && !strings.EqualFold(inst.NominalCurrency, "rub") {
-		return 0, fmt.Errorf("%w: %s nominal currency is %s", ErrUnsupportedCurrency, inst.Ticker, inst.NominalCurrency)
-	}
 	if !instrumentTypes[inst.Type] {
 		return 0, fmt.Errorf("%w: instrument type %q not tradable", ErrNotWhitelisted, inst.Type)
+	}
+	if inst.Type == "bond" {
+		if !(inst.Nominal > 0) || math.IsInf(inst.Nominal, 0) {
+			return 0, fmt.Errorf("%w: bond nominal must be positive and finite, got %v", ErrInvalidOrder, inst.Nominal)
+		}
+		if !strings.EqualFold(inst.NominalCurrency, "rub") {
+			return 0, fmt.Errorf("%w: %s nominal currency is %q (want RUB)", ErrUnsupportedCurrency, inst.Ticker, inst.NominalCurrency)
+		}
+		if inst.AciCurrency != "" && !strings.EqualFold(inst.AciCurrency, "rub") {
+			return 0, fmt.Errorf("%w: %s ACI currency is %s", ErrUnsupportedCurrency, inst.Ticker, inst.AciCurrency)
+		}
+	} else if inst.NominalCurrency != "" && !strings.EqualFold(inst.NominalCurrency, "rub") {
+		return 0, fmt.Errorf("%w: %s nominal currency is %s", ErrUnsupportedCurrency, inst.Ticker, inst.NominalCurrency)
 	}
 	if inst.Lot <= 0 {
 		return 0, fmt.Errorf("%w: instrument lot must be positive, got %d", ErrInvalidOrder, inst.Lot)
@@ -216,18 +227,20 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 		return 0, fmt.Errorf("%w: lots must be positive, got %d", ErrInvalidOrder, in.Lots)
 	}
 	if !(in.Price > 0) || math.IsInf(in.Price, 0) || in.Price > 1e9 {
-		// !(price > 0) уже ловит <=0 и NaN (любое сравнение с NaN — false);
-		// IsInf и потолок 1e9 защищают от переполнения int64 в наносах.
 		return 0, fmt.Errorf("%w: price must be a positive finite number <= 1e9, got %v", ErrInvalidOrder, in.Price)
+	}
+	priceQ := tinvest.FloatToQuotation(in.Price)
+	priceNanos, okP := quotationNanos(priceQ)
+	if !okP || priceNanos <= 0 {
+		return 0, fmt.Errorf("%w: quantized price must be >= 1e-9 RUB, got %v", ErrInvalidOrder, in.Price)
 	}
 	if math.IsNaN(inst.MinPriceIncrement) || math.IsInf(inst.MinPriceIncrement, 0) || inst.MinPriceIncrement < 0 {
 		return 0, fmt.Errorf("%w: invalid instrument min_price_increment %v", ErrInvalidOrder, inst.MinPriceIncrement)
 	}
 	if inst.MinPriceIncrement > 0 {
-		priceNanos, okP := quotationNanos(tinvest.FloatToQuotation(in.Price))
-		stepNanos, okS := quotationNanos(tinvest.FloatToQuotation(inst.MinPriceIncrement))
-		if !okP || !okS || stepNanos <= 0 || priceNanos%stepNanos != 0 {
-			return 0, fmt.Errorf("%w: price %v is not a multiple of min_price_increment %v", ErrInvalidOrder, in.Price, inst.MinPriceIncrement)
+		stepNanos, okS := stepInRubNanos(inst)
+		if !okS || stepNanos <= 0 || priceNanos%stepNanos != 0 {
+			return 0, fmt.Errorf("%w: price %v is not a multiple of price step (%v)", ErrInvalidOrder, in.Price, inst.MinPriceIncrement)
 		}
 	}
 	if math.IsNaN(inst.AciValue) || math.IsInf(inst.AciValue, 0) || inst.AciValue < 0 {
@@ -244,42 +257,72 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 		return 0, fmt.Errorf("%w: have %d lots, selling %d", ErrShortForbidden, snap.PositionLots[inst.UID], in.Lots)
 	}
 
-	unitGross := in.Price
+	unitGross := tinvest.QuotationToFloat(priceQ)
 	if inst.Type == "bond" {
-		unitGross += inst.AciValue
+		unitGross += tinvest.QuotationToFloat(tinvest.FloatToQuotation(inst.AciValue))
 	}
 	sum := float64(in.Lots) * float64(inst.Lot) * unitGross
 	if !(sum > 0) || math.IsInf(sum, 0) {
 		return 0, fmt.Errorf("%w: order sum is not a positive finite number (%v)", ErrInvalidOrder, sum)
 	}
-	if sum > e.cfg.MaxOrderRUB {
+	if !(sum <= e.cfg.MaxOrderRUB) || math.IsInf(e.cfg.MaxOrderRUB, 0) {
 		return 0, fmt.Errorf("%w: %.2f > %.2f", ErrOrderTooBig, sum, e.cfg.MaxOrderRUB)
 	}
 
 	if in.Direction == "buy" {
-		feeRate := 0.0
-		if e.cfg.CommissionBps > 0 {
-			feeRate = e.cfg.CommissionBps / 10_000
+		if !(e.cfg.CommissionBps >= 0) || math.IsInf(e.cfg.CommissionBps, 0) {
+			return 0, fmt.Errorf("%w: invalid commission_bps %v", ErrInvalidOrder, e.cfg.CommissionBps)
 		}
+		feeRate := e.cfg.CommissionBps / 10_000
 		requiredCash := sum * (1 + feeRate)
-		if math.IsNaN(requiredCash) || math.IsInf(requiredCash, 0) || snap.FreeRUB < requiredCash {
+		if !(requiredCash > 0) || math.IsInf(requiredCash, 0) || !(snap.FreeRUB >= requiredCash) {
 			return 0, fmt.Errorf("%w: free %.2f < %.2f (order %.2f + commission %.2f%%)", ErrInsufficientCash, snap.FreeRUB, requiredCash, sum, feeRate*100)
 		}
-		// Покупка меняет СОСТАВ портфеля, а не его итог: рубли конвертируются
-		// в бумаги, TotalRUB не меняется этой сделкой. Знаменатель — текущий
-		// TotalRUB "как есть", без +sum. Fail closed: если итог портфеля
-		// неизвестен (<=0, NaN, Inf) или получившаяся доля не является
-		// конечным числом — считаем лимит превышенным, а не пропускаем заявку.
 		total := snap.TotalRUB
 		if !(total > 0) || math.IsInf(total, 0) {
 			return 0, fmt.Errorf("%w: portfolio total unknown (%v)", ErrPositionShare, total)
 		}
-		share := (snap.PositionValueRUB[inst.UID] + sum) / total
-		if math.IsNaN(share) || math.IsInf(share, 0) || share > e.cfg.MaxPositionShare {
+		existingVal := snap.PositionValueRUB[inst.UID]
+		if math.IsNaN(existingVal) || math.IsInf(existingVal, 0) {
+			return 0, fmt.Errorf("%w: existing position value invalid (%v)", ErrPositionShare, existingVal)
+		}
+		if existingVal < 0 {
+			existingVal = 0 // короткая позиция не должна уменьшать расчётную долю новой покупки
+		}
+		share := (existingVal + sum) / total
+		if !(share <= e.cfg.MaxPositionShare) || math.IsInf(share, 0) {
 			return 0, fmt.Errorf("%w: %.4f > %.4f", ErrPositionShare, share, e.cfg.MaxPositionShare)
 		}
 	}
 	return sum, nil
+}
+
+// stepInRubNanos переводит шаг цены инструмента в наносы рубля (1e-9 ₽).
+// Для облигаций MinPriceIncrement в API задаётся в процентах от номинала
+// (пунктах), поэтому рублёвый шаг равен (MinPriceIncrement / 100) * Nominal —
+// вычисляется через big.Int без потерь точности float64 и без переполнения int64.
+func stepInRubNanos(inst instruments.Instrument) (int64, bool) {
+	rawStepNanos, ok := quotationNanos(tinvest.FloatToQuotation(inst.MinPriceIncrement))
+	if !ok || rawStepNanos <= 0 {
+		return 0, false
+	}
+	if inst.Type != "bond" {
+		return rawStepNanos, true
+	}
+	nomNanos, ok := quotationNanos(tinvest.FloatToQuotation(inst.Nominal))
+	if !ok || nomNanos <= 0 {
+		return 0, false
+	}
+	// (rawStepNanos * nomNanos) / (100 * 1e9) с округлением к ближайшему наносу.
+	denom := big.NewInt(100 * 1_000_000_000)
+	num := new(big.Int).Mul(big.NewInt(rawStepNanos), big.NewInt(nomNanos))
+	half := new(big.Int).Rsh(denom, 1)
+	num.Add(num, half)
+	res := new(big.Int).Quo(num, denom)
+	if !res.IsInt64() {
+		return 0, false
+	}
+	return res.Int64(), res.Int64() > 0
 }
 
 func quotationNanos(q *investapi.Quotation) (int64, bool) {

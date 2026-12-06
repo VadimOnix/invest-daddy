@@ -121,6 +121,7 @@ func tradeFake(t *testing.T) *tinvesttest.Fake {
 			return &investapi.BondResponse{Instrument: &investapi.Bond{
 				Uid:      r.GetId(),
 				Ticker:   "SU26238",
+				Lot:      1,
 				Currency: "rub",
 				Nominal:  money("rub", 1000),
 				AciValue: money("rub", 0),

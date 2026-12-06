@@ -3,6 +3,7 @@ package mcptools
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -18,15 +19,6 @@ import (
 
 func (h *Handlers) tradeCtx(ctx context.Context) context.Context {
 	return tinvest.WithToken(ctx, h.Cfg.TradeToken())
-}
-
-// orderReadCtx использует TRADE-токен, если он настроен, иначе фолбэчит на
-// RO-токен (например, в PAPER_TRADING режиме без торгового токена).
-func (h *Handlers) orderReadCtx(ctx context.Context) context.Context {
-	if tok := h.Cfg.TradeToken(); tok != "" {
-		return tinvest.WithToken(ctx, tok)
-	}
-	return h.roCtx(ctx)
 }
 
 // guardAccount — обязательная первая проверка каждого торгового хендлера:
@@ -105,10 +97,25 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 	for _, p := range pf.GetPositions() {
 		qty := tinvest.QuotationToFloat(p.GetQuantity())
 		cur := tinvest.MoneyToFloat(p.GetCurrentPrice())
-		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd()) // nil-safe: 0 для не-облигаций
+		curCurrency := p.GetCurrentPrice().GetCurrency()
+		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd())
+		nkdCurrency := p.GetCurrentNkd().GetCurrency()
+		if curCurrency == "" {
+			if inst, ok := h.Cache.Resolve(p.GetInstrumentUid()); ok {
+				curCurrency = inst.Currency
+			}
+		}
+		if !isRUBOrEmpty(curCurrency) {
+			continue // не-RUB позиции на мультивалютном счёте не смешиваем как рубли
+		}
+		if nkd != 0 && !isRUBOrEmpty(nkdCurrency) {
+			return risk.Snapshot{}, fmt.Errorf("position %s has non-RUB NKD currency %q", p.GetInstrumentUid(), nkdCurrency)
+		}
 		val := qty*cur + qty*nkd
-		snap.PositionValueRUB[p.GetInstrumentUid()] = val
-		positionsSum += val
+		snap.PositionValueRUB[p.GetInstrumentUid()] += val
+		if val > 0 {
+			positionsSum += val
+		}
 	}
 	snap.TotalRUB = portfolioTotalRUB(pf, positionsSum)
 
@@ -163,21 +170,55 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 		if remLots <= 0 {
 			continue
 		}
+		if ordCur := o.GetCurrency(); !isRUBOrEmpty(ordCur) {
+			continue
+		}
 		var exposure float64
-		if initTotal := tinvest.MoneyToFloat(o.GetInitialOrderPrice()); initTotal > 0 && o.GetLotsRequested() > 0 {
+		initOrderPrice := o.GetInitialOrderPrice()
+		if initTotal := tinvest.MoneyToFloat(initOrderPrice); initTotal > 0 && o.GetLotsRequested() > 0 && isRUBOrEmpty(initOrderPrice.GetCurrency()) {
 			exposure = initTotal * (float64(remLots) / float64(o.GetLotsRequested()))
 		} else {
 			oi, ok := h.Cache.Resolve(o.GetInstrumentUid())
 			if !ok || oi.Lot <= 0 {
 				return risk.Snapshot{}, fmt.Errorf("cannot resolve lot size for active buy order %s (%s)", o.GetOrderId(), o.GetInstrumentUid())
 			}
-			secPrice := tinvest.MoneyToFloat(o.GetInitialSecurityPrice())
+			secPriceMV := o.GetInitialSecurityPrice()
+			if !isRUBOrEmpty(secPriceMV.GetCurrency()) {
+				continue
+			}
+			secPrice := tinvest.MoneyToFloat(secPriceMV)
+			if !(secPrice > 0) || math.IsInf(secPrice, 0) {
+				return risk.Snapshot{}, fmt.Errorf("cannot value active buy order %s (%s): missing or invalid price", o.GetOrderId(), o.GetInstrumentUid())
+			}
 			if oi.Type == "bond" {
 				secPrice += oi.AciValue
 			}
 			exposure = float64(remLots) * float64(oi.Lot) * secPrice
 		}
+		if !(exposure > 0) || math.IsInf(exposure, 0) {
+			return risk.Snapshot{}, fmt.Errorf("invalid exposure %v for active buy order %s", exposure, o.GetOrderId())
+		}
 		snap.PositionValueRUB[o.GetInstrumentUid()] += exposure
+	}
+
+	if h.Cfg.PaperTrading {
+		h.paperMu.RLock()
+		for _, po := range h.paperOrders {
+			if po.direction == "buy" {
+				snap.FreeRUB -= po.cashReserved
+				if snap.FreeRUB < 0 {
+					snap.FreeRUB = 0
+				}
+				snap.PositionValueRUB[po.uid] += po.sumRUB
+			} else if po.direction == "sell" {
+				rem := snap.PositionLots[po.uid] - po.lots
+				if rem < 0 {
+					rem = 0
+				}
+				snap.PositionLots[po.uid] = rem
+			}
+		}
+		h.paperMu.RUnlock()
 	}
 	return snap, nil
 }
@@ -225,6 +266,12 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 	if in.Direction != "buy" && in.Direction != "sell" {
 		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: direction must be \"buy\" or \"sell\", got %q", risk.ErrInvalidOrder, in.Direction)
 	}
+	if in.Lots <= 0 {
+		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: lots must be positive, got %d", risk.ErrInvalidOrder, in.Lots)
+	}
+	if !(in.Price > 0) || math.IsInf(in.Price, 0) || in.Price > 1e9 {
+		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: price must be a positive finite number <= 1e9, got %v", risk.ErrInvalidOrder, in.Price)
+	}
 	key := in.IdempotencyKey
 	switch {
 	case key == "":
@@ -232,33 +279,65 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 	case len(key) > 36:
 		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: idempotency_key too long (max 36 chars), got %d", risk.ErrInvalidOrder, len(key))
 	}
+	// Быстрый pre-check динамического запрета торговли ДО походов в сеть и кэш.
+	if ok, reason := h.Cfg.TradingAllowed(); !ok {
+		err := fmt.Errorf("%w: %s", risk.ErrTradingDisabled, reason)
+		if h.Risk != nil && h.Risk.Audit() != nil {
+			_ = h.Risk.Audit().Log("order_check", map[string]any{
+				"intent":  risk.OrderIntent{AccountID: in.AccountID, InstrumentID: in.InstrumentID, Lots: in.Lots, Price: in.Price, Direction: in.Direction},
+				"verdict": err.Error(),
+			})
+		}
+		return nil, PostLimitOrderOut{}, err
+	}
 
 	if err := h.Cache.Ensure(ctx); err != nil {
 		return nil, PostLimitOrderOut{}, fmt.Errorf("instrument cache unavailable: %w", err)
 	}
 	inst, ok := h.Cache.Resolve(in.InstrumentID)
 	if !ok {
+		if h.Cache.IsAmbiguousTicker(in.InstrumentID) {
+			return nil, PostLimitOrderOut{}, fmt.Errorf("%w: ticker %q is ambiguous (multiple instruments share it), specify exact uid", risk.ErrInvalidOrder, in.InstrumentID)
+		}
 		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: instrument %q not found", risk.ErrInvalidOrder, in.InstrumentID)
 	}
+	if !h.Cfg.InWhitelist(inst.UID) && h.Cache.IsAmbiguousTicker(inst.Ticker) {
+		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: ticker %q is shared by multiple instruments; whitelist exact uid %s", risk.ErrNotWhitelisted, inst.Ticker, inst.UID)
+	}
 	if inst.Type == "bond" {
-		// Освежаем НКД и валюту номинала напрямую у брокера (суточный кэш мог
-		// быть собран вчера до смены расчётной даты купона).
+		// Освежаем паспорт облигации у брокера (суточный кэш мог устареть по НКД
+		// или номиналу после амортизации).
 		bondResp, err := h.CL.Instruments.BondBy(h.roCtx(ctx), &investapi.InstrumentRequest{
 			IdType: investapi.InstrumentIdType_INSTRUMENT_ID_TYPE_UID, Id: inst.UID,
 		})
 		if err != nil {
 			return nil, PostLimitOrderOut{}, fmt.Errorf("fetch bond details: %w", err)
 		}
-		if b := bondResp.GetInstrument(); b != nil {
-			inst.Nominal = tinvest.MoneyToFloat(b.GetNominal())
-			inst.NominalCurrency = b.GetNominal().GetCurrency()
-			inst.AciValue = tinvest.MoneyToFloat(b.GetAciValue())
+		b := bondResp.GetInstrument()
+		if b == nil {
+			return nil, PostLimitOrderOut{}, fmt.Errorf("bond %q missing instrument payload in BondBy", inst.UID)
 		}
+		if b.GetLot() > 0 {
+			inst.Lot = b.GetLot()
+		}
+		if b.GetCurrency() != "" {
+			inst.Currency = b.GetCurrency()
+		}
+		if b.GetMinPriceIncrement() != nil {
+			inst.MinPriceIncrement = tinvest.QuotationToFloat(b.GetMinPriceIncrement())
+		}
+		inst.Nominal = tinvest.MoneyToFloat(b.GetNominal())
+		inst.NominalCurrency = b.GetNominal().GetCurrency()
+		inst.AciValue = tinvest.MoneyToFloat(b.GetAciValue())
+		inst.AciCurrency = b.GetAciValue().GetCurrency()
 	}
 
-	// Сериализация снапшота и отправки заявки — см. Handlers.tradeMu.
-	h.tradeMu.Lock()
-	defer h.tradeMu.Unlock()
+	// Сериализация снапшота и отправки заявки с отменой по ctx.Done().
+	unlock, err := h.lockTrade(ctx)
+	if err != nil {
+		return nil, PostLimitOrderOut{}, err
+	}
+	defer unlock()
 
 	snap, err := h.buildSnapshot(ctx, in.AccountID)
 	if err != nil {
@@ -300,8 +379,32 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 			_ = res.Release()
 			return nil, PostLimitOrderOut{}, fmt.Errorf("audit unavailable, paper order refused: %w", logErr)
 		}
+		paperID := "paper-" + key
+		feeRate := h.Cfg.CommissionBps / 10_000
+		h.paperMu.Lock()
+		if h.paperOrders == nil {
+			h.paperOrders = map[string]paperOrder{}
+		}
+		h.paperOrders[paperID] = paperOrder{
+			out: OrderOut{
+				OrderID:       paperID,
+				InstrumentUID: inst.UID,
+				Ticker:        inst.Ticker,
+				Direction:     directionEnum(in.Direction).String(),
+				Status:        "PAPER_SIMULATED",
+				LotsRequested: in.Lots,
+				LotsExecuted:  0,
+				InitialPrice:  tinvest.QuotationToFloat(req.GetPrice()),
+			},
+			uid:          inst.UID,
+			direction:    in.Direction,
+			lots:         in.Lots,
+			sumRUB:       res.Sum,
+			cashReserved: res.Sum * (1 + feeRate),
+		}
+		h.paperMu.Unlock()
 		return nil, PostLimitOrderOut{
-			OrderID:             "paper-" + key,
+			OrderID:             paperID,
 			IdempotencyKey:      key,
 			Status:              "PAPER_SIMULATED",
 			Message:             "paper mode: order passed risk checks and was logged without sending to broker",
@@ -397,16 +500,30 @@ func (h *Handlers) CancelOrder(ctx context.Context, _ *mcp.CallToolRequest, in C
 	if err := h.guardAccount(in.AccountID); err != nil {
 		return nil, CancelOrderOut{}, err
 	}
+	in.OrderID = strings.TrimSpace(in.OrderID)
+	if in.OrderID == "" {
+		return nil, CancelOrderOut{}, fmt.Errorf("%w: order_id must not be empty", risk.ErrInvalidOrder)
+	}
+	if ok, reason := h.Cfg.TradingAllowed(); !ok {
+		return nil, CancelOrderOut{}, fmt.Errorf("%w: %s", risk.ErrTradingDisabled, reason)
+	}
 
-	// Сериализовано с post_limit_order: отмена мутирует заблокированные
-	// брокером лоты/деньги, от которых зависит снапшот параллельной заявки.
-	h.tradeMu.Lock()
-	defer h.tradeMu.Unlock()
+	unlock, err := h.lockTrade(ctx)
+	if err != nil {
+		return nil, CancelOrderOut{}, err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, CancelOrderOut{}, err
+	}
 
 	if h.Cfg.PaperTrading {
 		if logErr := h.Risk.Audit().Log("order_cancel_paper", in); logErr != nil {
 			return nil, CancelOrderOut{}, fmt.Errorf("audit unavailable, cancel refused: %w", logErr)
 		}
+		h.paperMu.Lock()
+		delete(h.paperOrders, in.OrderID)
+		h.paperMu.Unlock()
 		return nil, CancelOrderOut{CancelledAt: time.Now().UTC().Format(time.RFC3339)}, nil
 	}
 
@@ -473,13 +590,20 @@ func (h *Handlers) GetOrders(ctx context.Context, _ *mcp.CallToolRequest, in Get
 		return nil, GetOrdersOut{}, err
 	}
 	_ = h.Cache.Ensure(ctx) // best effort: деградация без кэша — заявки без тикеров
-	resp, err := h.CL.Orders.GetOrders(h.orderReadCtx(ctx), &investapi.GetOrdersRequest{AccountId: in.AccountID})
+	resp, err := h.CL.Orders.GetOrders(h.roCtx(ctx), &investapi.GetOrdersRequest{AccountId: in.AccountID})
 	if err != nil {
 		return nil, GetOrdersOut{}, err
 	}
 	out := GetOrdersOut{Orders: []OrderOut{}}
 	for _, o := range resp.GetOrders() {
 		out.Orders = append(out.Orders, h.mapOrderState(o))
+	}
+	if h.Cfg.PaperTrading {
+		h.paperMu.RLock()
+		for _, po := range h.paperOrders {
+			out.Orders = append(out.Orders, po.out)
+		}
+		h.paperMu.RUnlock()
 	}
 	return nil, out, nil
 }
@@ -493,8 +617,16 @@ func (h *Handlers) GetOrderState(ctx context.Context, _ *mcp.CallToolRequest, in
 	if err := h.guardAccount(in.AccountID); err != nil {
 		return nil, OrderOut{}, err
 	}
+	if h.Cfg.PaperTrading {
+		h.paperMu.RLock()
+		po, ok := h.paperOrders[in.OrderID]
+		h.paperMu.RUnlock()
+		if ok {
+			return nil, po.out, nil
+		}
+	}
 	_ = h.Cache.Ensure(ctx) // best effort
-	resp, err := h.CL.Orders.GetOrderState(h.orderReadCtx(ctx), &investapi.GetOrderStateRequest{AccountId: in.AccountID, OrderId: in.OrderID})
+	resp, err := h.CL.Orders.GetOrderState(h.roCtx(ctx), &investapi.GetOrderStateRequest{AccountId: in.AccountID, OrderId: in.OrderID})
 	if err != nil {
 		return nil, OrderOut{}, err
 	}

@@ -29,6 +29,7 @@ type Instrument struct {
 	Nominal           float64 `json:"nominal,omitempty"`
 	NominalCurrency   string  `json:"nominal_currency,omitempty"`
 	AciValue          float64 `json:"aci_value,omitempty"`
+	AciCurrency       string  `json:"aci_currency,omitempty"`
 }
 
 type FetchFunc func(ctx context.Context) ([]Instrument, error)
@@ -251,6 +252,17 @@ func (c *Cache) Resolve(idOrTicker string) (Instrument, bool) {
 	return Instrument{}, false
 }
 
+// IsAmbiguousTicker возвращает true, если одному тикеру соответствует более
+// одного инструмента в справочнике (требуется явный UID).
+func (c *Cache) IsAmbiguousTicker(ticker string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.byUID[ticker]; ok {
+		return false
+	}
+	return len(c.byTicker[strings.ToUpper(strings.TrimSpace(ticker))]) > 1
+}
+
 // Search ищет инструменты в загруженном кэше по тикеру, UID, FIGI или подстроке
 // названия (без учёта регистра). Точные совпадения тикера/UID идут первыми,
 // затем префиксные по тикеру, затем подстрочные.
@@ -345,6 +357,7 @@ func FetchAll(cl *tinvest.Clients, token func() string) FetchFunc {
 				Nominal:           tinvest.MoneyToFloat(b.GetNominal()),
 				NominalCurrency:   b.GetNominal().GetCurrency(),
 				AciValue:          tinvest.MoneyToFloat(b.GetAciValue()),
+				AciCurrency:       b.GetAciValue().GetCurrency(),
 			})
 		}
 		etfs, err := cl.Instruments.Etfs(ctx, req)

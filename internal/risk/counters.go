@@ -41,6 +41,9 @@ func NewCounterStore(path string) (*CounterStore, error) {
 	if err := json.Unmarshal(data, &s.cur); err != nil {
 		return nil, fmt.Errorf("risk: corrupt counters file %s: %w", path, err)
 	}
+	if s.cur.Orders < 0 || !(s.cur.Turnover >= 0) || math.IsInf(s.cur.Turnover, 0) {
+		return nil, fmt.Errorf("risk: invalid counter values in %s: orders=%d turnover=%v", path, s.cur.Orders, s.cur.Turnover)
+	}
 	return s, nil
 }
 
@@ -74,7 +77,7 @@ func (s *CounterStore) Reserve(date string, sum float64, maxOrders int, maxTurno
 	if orders+1 > maxOrders {
 		return fmt.Errorf("%w: %d today", ErrTooManyOrders, orders)
 	}
-	if turnover+sum > maxTurnover {
+	if !(turnover+sum <= maxTurnover) || math.IsInf(maxTurnover, 0) {
 		return fmt.Errorf("%w: %.2f + %.2f > %.2f", ErrTurnoverLimit, turnover, sum, maxTurnover)
 	}
 
@@ -101,11 +104,11 @@ func (s *CounterStore) Release(date string, sum float64) error {
 		return nil
 	}
 	s.cur.Orders--
-	if s.cur.Orders < 0 {
-		s.cur.Orders = 0
-	}
 	s.cur.Turnover -= sum
-	if s.cur.Turnover < 0 {
+	if s.cur.Orders <= 0 {
+		s.cur.Orders = 0
+		s.cur.Turnover = 0
+	} else if !(s.cur.Turnover >= 0) || math.IsInf(s.cur.Turnover, 0) {
 		s.cur.Turnover = 0
 	}
 	return s.persistLocked()
@@ -141,5 +144,12 @@ func (s *CounterStore) persistLocked() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	if dirF, err := os.Open(filepath.Dir(s.path)); err == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
+	}
+	return nil
 }

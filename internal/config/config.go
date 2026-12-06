@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -100,19 +101,19 @@ func Load(getenv func(string) string) (*Config, error) {
 		return nil, err
 	}
 
-	if c.MaxOrderRUB <= 0 {
+	if !(c.MaxOrderRUB > 0) {
 		return nil, fmt.Errorf("MAX_ORDER_RUB must be > 0, got %v", c.MaxOrderRUB)
 	}
-	if c.MaxTurnoverPerDay <= 0 {
+	if !(c.MaxTurnoverPerDay > 0) {
 		return nil, fmt.Errorf("MAX_TURNOVER_PER_DAY must be > 0, got %v", c.MaxTurnoverPerDay)
 	}
 	if c.MaxOrdersPerDay <= 0 {
 		return nil, fmt.Errorf("MAX_ORDERS_PER_DAY must be > 0, got %d", c.MaxOrdersPerDay)
 	}
-	if c.MaxPositionShare <= 0 || c.MaxPositionShare > 1 {
+	if !(c.MaxPositionShare > 0 && c.MaxPositionShare <= 1) {
 		return nil, fmt.Errorf("MAX_POSITION_SHARE must be in (0, 1], got %v", c.MaxPositionShare)
 	}
-	if c.CommissionBps < 0 || c.CommissionBps > 1000 {
+	if !(c.CommissionBps >= 0 && c.CommissionBps <= 1000) {
 		return nil, fmt.Errorf("COMMISSION_BPS must be in [0, 1000], got %v", c.CommissionBps)
 	}
 
@@ -149,6 +150,9 @@ func parseFloat(s, name string) (float64, error) {
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", name, err)
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("%s: must be a finite number, got %q", name, s)
 	}
 	return v, nil
 }
@@ -216,9 +220,9 @@ func (c *Config) TradingAllowed() (bool, string) {
 	}
 	switch _, err := os.Stat(c.KillSwitchFile); {
 	case err == nil:
-		return false, "kill switch file present: " + c.KillSwitchFile
+		return false, "kill switch active"
 	case !os.IsNotExist(err):
-		return false, "kill switch state unknown: " + err.Error()
+		return false, "kill switch state unknown"
 	}
 	return true, ""
 }
