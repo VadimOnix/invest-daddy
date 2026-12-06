@@ -39,9 +39,9 @@ rpc() {
   fi
 }
 
-check() { # check <label> <output>; падает при error/isError
+check() { # check <label> <output>; падает при protocol error или isError
   echo "--- $1:"; echo "$2" | head -c 1500; echo
-  echo "$2" | grep -q '"error"' && fail "$1 returned protocol error"
+  echo "$2" | grep -Eq '"jsonrpc":"2\.0".*"error"[[:space:]]*:' && fail "$1 returned protocol error"
   echo "$2" | grep -q '"isError":true' && fail "$1 returned tool error"
   return 0
 }
@@ -64,16 +64,29 @@ for t in list_accounts get_portfolio get_positions get_operations get_last_price
 done
 
 check list_accounts "$(tool list_accounts '{}')"
+check get_trading_status "$(tool get_trading_status '{}')"
+check search_instruments "$(tool search_instruments "{\"query\":\"$TICKER\"}")"
 check get_portfolio "$(tool get_portfolio "{\"account_id\":\"$ACC\"}")"
 check get_positions "$(tool get_positions "{\"account_id\":\"$ACC\"}")"
 
-# Лимитка глубоко ниже рынка (не исполнится), внутри MAX_ORDER_RUB.
-out=$(tool post_limit_order "{\"account_id\":\"$ACC\",\"instrument_id\":\"$TICKER\",\"lots\":1,\"price\":100,\"direction\":\"buy\"}")
+ob_out=$(tool get_order_book "{\"instrument_id\":\"$TICKER\",\"depth\":1}")
+check get_order_book "$ob_out"
+
+# Берём нижнюю планку цены из стакана (limit_down_rub / limit_down), если биржа её отдала,
+# иначе используем 100 ₽ — заявка гарантированно в допустимом коридоре и ниже рынка.
+PRICE=$(echo "$ob_out" | sed -n 's/.*"limit_down_rub":\([0-9.]*\).*/\1/p' | head -n 1)
+if [ -z "$PRICE" ] || [ "$PRICE" = "0" ]; then
+  PRICE="${SMOKE_PRICE:-100}"
+fi
+
+out=$(tool post_limit_order "{\"account_id\":\"$ACC\",\"instrument_id\":\"$TICKER\",\"lots\":1,\"price\":$PRICE,\"direction\":\"buy\"}")
 check post_limit_order "$out"
-echo "$out" | grep -q '"order_id"' || fail "no order_id in response"
-echo "order-posted"
+ORDER_ID=$(echo "$out" | sed -n 's/.*"order_id":"\([^"]*\)".*/\1/p' | head -n 1)
+[ -n "$ORDER_ID" ] || fail "no order_id in response"
+echo "order-posted: $ORDER_ID"
 
 check get_orders "$(tool get_orders "{\"account_id\":\"$ACC\"}")"
+check cancel_order "$(tool cancel_order "{\"account_id\":\"$ACC\",\"order_id\":\"$ORDER_ID\"}")"
 
 # Нарушение лимита: должно быть ОТКЛОНЕНО риск-движком (isError, текст MAX_ORDER_RUB).
 out=$(tool post_limit_order "{\"account_id\":\"$ACC\",\"instrument_id\":\"$TICKER\",\"lots\":1000,\"price\":300,\"direction\":\"buy\"}")

@@ -13,12 +13,19 @@ WorkingDirectory=/var/lib/tinvest-mcp
 # StateDirectory: systemd создаёт /var/lib/tinvest-mcp (chown tinvest:tinvest)
 # до ExecStart — вручную каталог создавать не нужно.
 StateDirectory=tinvest-mcp
+UMask=0077
+TimeoutStopSec=40
 Restart=on-failure
 RestartSec=3
 
 NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
 PrivateTmp=true
 ReadWritePaths=/var/lib/tinvest-mcp
 
