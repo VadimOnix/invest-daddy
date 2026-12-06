@@ -112,6 +112,18 @@ func tradeFake(t *testing.T) *tinvesttest.Fake {
 				Securities: []*investapi.PositionsSecurities{{InstrumentUid: "uid-sber", Balance: 200}},
 			}, nil
 		},
+		GetOrdersFunc: func(_ context.Context, r *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
+			return &investapi.GetOrdersResponse{}, nil
+		},
+		BondByFunc: func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
+			return &investapi.BondResponse{Instrument: &investapi.Bond{
+				Uid:      r.GetId(),
+				Ticker:   "SU26238",
+				Currency: "rub",
+				Nominal:  money("rub", 1000),
+				AciValue: money("rub", 0),
+			}}, nil
+		},
 	}
 	f.PostOrderFunc = func(_ context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
 		return &investapi.PostOrderResponse{
@@ -803,5 +815,126 @@ func TestCancelGetOrdersGuard(t *testing.T) {
 	}
 	if f.Auth() != "Bearer trade" {
 		t.Errorf("auth of last call: %q", f.Auth())
+	}
+}
+
+func TestPostOrderOpenBuyOrdersCountTowardPositionShare(t *testing.T) {
+	f := tradeFake(t)
+	// Портфель 100 000 ₽, текущей позиции SBER нет (0 ₽), но в стакане уже висит
+	// активная BUY-лимитка на 3 лота * 10 шт * 250 ₽ = 7 500 ₽.
+	f.GetPortfolioFunc = func(_ context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+		return &investapi.PortfolioResponse{
+			TotalAmountPortfolio:  money("rub", 100000),
+			TotalAmountCurrencies: money("rub", 100000),
+		}, nil
+	}
+	f.GetOrdersFunc = func(_ context.Context, r *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
+		return &investapi.GetOrdersResponse{Orders: []*investapi.OrderState{{
+			OrderId:               "open-buy-1",
+			InstrumentUid:         "uid-sber",
+			Direction:             investapi.OrderDirection_ORDER_DIRECTION_BUY,
+			ExecutionReportStatus: investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_NEW,
+			LotsRequested:         3,
+			LotsExecuted:          0,
+			InitialSecurityPrice:  money("rub", 250),
+		}}}, nil
+	}
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_POSITION_SHARE": "0.10"})
+
+	// Новая покупка на 5 000 ₽ вместе с открытой заявкой (7 500 ₽) даст 12 500 ₽ = 12.5% > 10%.
+	_, _, err := h.PostLimitOrder(context.Background(), nil, buyIn())
+	if !errors.Is(err, risk.ErrPositionShare) {
+		t.Fatalf("want ErrPositionShare when open BUY + new BUY > MAX_POSITION_SHARE, got %v", err)
+	}
+	if f.CallCount("PostOrder") != 0 {
+		t.Errorf("PostOrder must not be called, got %d", f.CallCount("PostOrder"))
+	}
+}
+
+func TestPostOrderSmartAccountZeroTotalsFallsBackToPositions(t *testing.T) {
+	f := tradeFake(t)
+	f.GetPortfolioFunc = func(_ context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+		return &investapi.PortfolioResponse{
+			// Смарт-счёт: все агрегаты nil/0, но позиции стоят 100 000 ₽.
+			Positions: []*investapi.PortfolioPosition{{
+				InstrumentUid:  "uid-ofz",
+				InstrumentType: "bond",
+				Quantity:       tinvest.FloatToQuotation(100),
+				CurrentPrice:   money("rub", 1000),
+			}},
+		}, nil
+	}
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"MAX_POSITION_SHARE": "0.10"})
+
+	// Покупка SBER на 5 000 ₽ при стоимости позиций 100 000 ₽ (доля 5% <= 10%) обязана пройти.
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err != nil {
+		t.Fatalf("smart account fallback total must allow buy within share limit, got %v", err)
+	}
+}
+
+func TestPostOrderLimitsLoadingInProgressFailsClosed(t *testing.T) {
+	f := tradeFake(t)
+	f.GetPositionsFunc = func(_ context.Context, r *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+		return &investapi.PositionsResponse{
+			LimitsLoadingInProgress: true,
+			Money:                   []*investapi.MoneyValue{money("rub", 50000)},
+		}, nil
+	}
+	h, _, _ := tradeDeps(t, f)
+
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err == nil {
+		t.Fatal("want error when broker LimitsLoadingInProgress is true")
+	}
+	if f.CallCount("PostOrder") != 0 {
+		t.Errorf("PostOrder must not be called while limits are loading, got %d", f.CallCount("PostOrder"))
+	}
+}
+
+func TestPostOrderBondFetchesLiveACIAndRejectsOverLimit(t *testing.T) {
+	f := tradeFake(t)
+	f.BondByFunc = func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
+		return &investapi.BondResponse{Instrument: &investapi.Bond{
+			Uid:      "uid-ofz",
+			Ticker:   "SU26238",
+			Currency: "rub",
+			Nominal:  money("rub", 1000),
+			AciValue: money("rub", 25), // живой НКД = 25 ₽ на бумагу
+		}}, nil
+	}
+	h, _, _ := tradeDeps(t, f)
+
+	// 10 * (980 + 25) = 10 050 ₽ > MAX_ORDER_RUB (10 000 ₽).
+	_, _, err := h.PostLimitOrder(context.Background(), nil, PostLimitOrderIn{
+		AccountID: "acc-exp", InstrumentID: "uid-ofz", Lots: 10, Price: 980, Direction: "buy",
+	})
+	if !errors.Is(err, risk.ErrOrderTooBig) {
+		t.Fatalf("want ErrOrderTooBig with live bond ACI included, got %v", err)
+	}
+	if f.CallCount("PostOrder") != 0 {
+		t.Errorf("PostOrder must not be called, got %d", f.CallCount("PostOrder"))
+	}
+}
+
+func TestPostOrderPreCanceledCtxReleasesReservation(t *testing.T) {
+	f := tradeFake(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	innerPositions := f.GetPositionsFunc
+	f.GetPositionsFunc = func(c context.Context, r *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+		resp, err := innerPositions(c, r)
+		cancel() // контекст отменяется сразу после сборки снапшота, ДО отправки PostOrder
+		return resp, err
+	}
+	h, _, counters := tradeDepsWithEnv(t, f, map[string]string{"MAX_ORDERS_PER_DAY": "1"})
+
+	_, _, err := h.PostLimitOrder(ctx, nil, buyIn())
+	if err == nil {
+		t.Fatal("want error when ctx is canceled before PostOrder")
+	}
+	if f.CallCount("PostOrder") != 0 {
+		t.Errorf("PostOrder must not be called on pre-canceled ctx, got %d", f.CallCount("PostOrder"))
+	}
+	orders, _ := counters.Get(today())
+	if orders != 0 {
+		t.Errorf("daily reservation must be released when PostOrder never started, got %d", orders)
 	}
 }

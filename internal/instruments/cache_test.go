@@ -59,6 +59,9 @@ func TestResolve(t *testing.T) {
 	if _, ok := c.Resolve("nope"); ok {
 		t.Error("unknown must not resolve")
 	}
+	if inst, ok := c.Resolve("sber"); !ok || inst.UID != "uid-sber" {
+		t.Errorf("case-insensitive ticker resolve failed: %+v ok=%v", inst, ok)
+	}
 }
 
 func TestFileSurvivesRestart(t *testing.T) {

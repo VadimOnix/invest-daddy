@@ -211,3 +211,42 @@ func TestLimitsParsing(t *testing.T) {
 		t.Fatal("want parse error")
 	}
 }
+
+func TestCommissionBpsParsingAndBounds(t *testing.T) {
+	c, err := Load(env(valid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.CommissionBps != 30 {
+		t.Errorf("default CommissionBps = %v, want 30", c.CommissionBps)
+	}
+
+	m := valid()
+	m["COMMISSION_BPS"] = "0"
+	c, err = Load(env(m))
+	if err != nil || c.CommissionBps != 0 {
+		t.Fatalf("COMMISSION_BPS=0 must be allowed, got c=%+v err=%v", c, err)
+	}
+
+	m["COMMISSION_BPS"] = "-1"
+	if _, err := Load(env(m)); err == nil {
+		t.Error("want error for negative COMMISSION_BPS")
+	}
+
+	m["COMMISSION_BPS"] = "1001"
+	if _, err := Load(env(m)); err == nil {
+		t.Error("want error for excessive COMMISSION_BPS > 1000")
+	}
+}
+
+func TestWhitelistCaseInsensitive(t *testing.T) {
+	m := valid()
+	m["INSTRUMENT_WHITELIST"] = "sber, UID-AbC"
+	c, err := Load(env(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.InWhitelist("SBER") || !c.InWhitelist("sber") || !c.InWhitelist("uid-abc") {
+		t.Errorf("expected case-insensitive whitelist match")
+	}
+}

@@ -23,7 +23,11 @@ func TestFetchAll(t *testing.T) {
 		},
 		BondsFunc: func(context.Context, *investapi.InstrumentsRequest) (*investapi.BondsResponse, error) {
 			return &investapi.BondsResponse{Instruments: []*investapi.Bond{
-				{Uid: "uid-bond", Figi: "figi-bond", Ticker: "BOND", ClassCode: "TQOB", Name: "Bond Co", Currency: "rub", Lot: 1},
+				{
+					Uid: "uid-bond", Figi: "figi-bond", Ticker: "BOND", ClassCode: "TQOB", Name: "Bond Co", Currency: "rub", Lot: 1,
+					Nominal:  &investapi.MoneyValue{Currency: "rub", Units: 1000},
+					AciValue: &investapi.MoneyValue{Currency: "rub", Units: 15, Nano: 500_000_000},
+				},
 			}}, nil
 		},
 		EtfsFunc: func(context.Context, *investapi.InstrumentsRequest) (*investapi.EtfsResponse, error) {
@@ -68,5 +72,9 @@ func TestFetchAll(t *testing.T) {
 
 	if got := f.Auth(); got != "Bearer ro-token" {
 		t.Errorf("auth header: %q, want %q", got, "Bearer ro-token")
+	}
+	bond, ok := c.Resolve("BOND")
+	if !ok || bond.Nominal != 1000 || bond.NominalCurrency != "rub" || bond.AciValue != 15.5 {
+		t.Errorf("bond nominal/aci metadata not cached: %+v", bond)
 	}
 }

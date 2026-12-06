@@ -421,3 +421,54 @@ func TestReservationReleaseFreesSlot(t *testing.T) {
 		t.Fatalf("slot must be free after release: %v", err)
 	}
 }
+
+func TestRejectsMisalignedMinPriceIncrement(t *testing.T) {
+	e := testEngine(t, testConfig(t))
+	inst := sber
+	inst.MinPriceIncrement = 0.10
+
+	bad := intent()
+	bad.Price = 250.05 // не кратно 0.10
+	if _, err := e.CheckOrder(bad, inst, snap()); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatalf("want ErrInvalidOrder for misaligned price, got %v", err)
+	}
+
+	good := intent()
+	good.Price = 250.30 // 250.30 / 0.10 — классическая ловушка float64, должна проходить точно
+	if _, err := e.CheckOrder(good, inst, snap()); err != nil {
+		t.Fatalf("aligned 250.30 at step 0.10 must pass, got %v", err)
+	}
+}
+
+func TestBondOrderIncludesACIAndChecksNominalCurrency(t *testing.T) {
+	cfg := testConfig(t)
+	e := testEngine(t, cfg)
+
+	ofz := instruments.Instrument{
+		UID: "uid-ofz", Ticker: "SU26238", Lot: 1, Currency: "rub", Type: "bond",
+		Nominal: 1000, NominalCurrency: "rub", AciValue: 30,
+	}
+	// 10 * (980 + 30) = 10100 > MAX_ORDER_RUB (10000)
+	in := OrderIntent{AccountID: "acc-exp", InstrumentID: "uid-ofz", Lots: 10, Price: 980, Direction: "buy"}
+	if _, err := e.CheckOrder(in, ofz, snap()); !errors.Is(err, ErrOrderTooBig) {
+		t.Fatalf("want ErrOrderTooBig when clean+ACI exceeds MAX_ORDER_RUB, got %v", err)
+	}
+
+	// Замещающая облигация: расчёты в RUB, но номинал в USD — запрещено.
+	fxBond := ofz
+	fxBond.NominalCurrency = "usd"
+	in.Lots = 1
+	if _, err := e.CheckOrder(in, fxBond, snap()); !errors.Is(err, ErrUnsupportedCurrency) {
+		t.Fatalf("want ErrUnsupportedCurrency for non-RUB nominal bond, got %v", err)
+	}
+}
+
+func TestBuyChecksCommissionBuffer(t *testing.T) {
+	cfg := testConfig(t) // CommissionBps по умолчанию 30 (0.30%)
+	e := testEngine(t, cfg)
+	s := snap()
+	s.FreeRUB = 5000 // ровно сумма чистой сделки, но на комиссию 15 ₽ денег нет
+	if _, err := e.CheckOrder(intent(), sber, s); !errors.Is(err, ErrInsufficientCash) {
+		t.Fatalf("want ErrInsufficientCash when FreeRUB lacks commission buffer, got %v", err)
+	}
+}
