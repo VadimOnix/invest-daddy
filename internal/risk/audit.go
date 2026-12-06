@@ -20,8 +20,9 @@ var ErrAuditUnavailable = errors.New("risk: audit log unavailable")
 
 // Audit — JSONL-лог: одна строка на событие, полные тела запросов/ответов.
 type Audit struct {
-	mu sync.Mutex
-	f  *os.File
+	mu   sync.Mutex
+	path string
+	f    *os.File
 }
 
 func OpenAudit(path string) (*Audit, error) {
@@ -32,7 +33,30 @@ func OpenAudit(path string) (*Audit, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Audit{f: f}, nil
+	return &Audit{path: path, f: f}, nil
+}
+
+// Reopen атомарно переоткрывает файл аудита по тому же пути (для ротации
+// внешним logrotate по сигналу SIGHUP без потери строк в старый inode).
+func (a *Audit) Reopen() error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(a.path), 0o755); err != nil {
+		return err
+	}
+	nf, err := os.OpenFile(a.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	old := a.f
+	a.f = nf
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
 }
 
 // Log пишет одну JSON-строку {ts, event, data}. Если data не сериализуется
@@ -83,6 +107,9 @@ func (a *Audit) Log(event string, data any) error {
 	if _, err := a.f.Write(append(line, '\n')); err != nil {
 		return fmt.Errorf("%w: write: %v", ErrAuditUnavailable, err)
 	}
+	if err := a.f.Sync(); err != nil {
+		return fmt.Errorf("%w: sync: %v", ErrAuditUnavailable, err)
+	}
 	if marshalErr != nil {
 		return fmt.Errorf("risk: audit data not serializable, wrote fallback: %w", marshalErr)
 	}
@@ -96,5 +123,7 @@ func (a *Audit) Close() error {
 	if a == nil {
 		return nil
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return a.f.Close()
 }

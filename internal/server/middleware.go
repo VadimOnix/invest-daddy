@@ -19,3 +19,14 @@ func Auth(secret string, next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+// MaxBodyBytes ограничивает максимальный размер входящего HTTP-тела для защиты
+// от исчерпания памяти большими JSON-RPC запросами.
+func MaxBodyBytes(limit int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
+}

@@ -42,46 +42,56 @@ type fileFormat struct {
 // после неудачного fetch не запускаем новый сетевой вызов минимум столько
 // времени, чтобы недоступный API не долбился на каждый Ensure. Вынесено в
 // поле, а не const, чтобы тесты могли укоротить окно без реального sleep.
-const defaultFailureCooldown = 30 * time.Second
+const (
+	defaultFailureCooldown = 30 * time.Second
+	defaultFetchTimeout    = 30 * time.Second
+)
 
 type Cache struct {
-	mu   sync.Mutex
-	cond *sync.Cond // будит горутины, ждущие завершения fetchInFlight
+	mu sync.Mutex
 
 	path            string
 	ttl             time.Duration
 	fetch           FetchFunc
 	failureCooldown time.Duration
+	fetchTimeout    time.Duration
 
 	fetchedAt time.Time
 	loaded    bool // true, только если byUID/byTicker реально содержат данные
 	byUID     map[string]Instrument
 	byTicker  map[string][]Instrument
 
-	fileTried     bool // файл на диске читаем не более одного раза за жизнь Cache
-	fetchInFlight bool
-	lastErr       error
-	lastFailedAt  time.Time
+	fileTried    bool          // файл на диске читаем не более одного раза за жизнь Cache
+	fetchDone    chan struct{} // не-nil, пока фоновый fetch в полёте; закрывается по завершении
+	lastErr      error
+	lastFailedAt time.Time
 }
 
 func New(path string, ttl time.Duration, fetch FetchFunc) *Cache {
-	c := &Cache{path: path, ttl: ttl, fetch: fetch, failureCooldown: defaultFailureCooldown}
-	c.cond = sync.NewCond(&c.mu)
-	return c
+	return &Cache{
+		path:            path,
+		ttl:             ttl,
+		fetch:           fetch,
+		failureCooldown: defaultFailureCooldown,
+		fetchTimeout:    defaultFetchTimeout,
+	}
 }
 
 // Ensure гарантирует свежий кэш: память → файл (один раз за жизнь Cache) →
 // сеть.
 //
-// Сетевой fetch выполняется без удержания мьютекса — конкурентные
-// Resolve/Ensure не блокируются на время сетевого вызова. Пока fetch уже
-// летит, повторные Ensure либо немедленно отдают устаревшие данные (если
-// они уже есть), либо ждут результата текущего fetch (если данных ещё нет
-// вообще). После неудачного fetch (включая панику внутри FetchFunc —
-// см. safeFetch) действует cooldown (failureCooldown): соседние Ensure не
-// запускают новый сетевой вызов, а отдают старые данные (если есть) или
-// последнюю ошибку (если данных нет).
+// Сетевой fetch выполняется в отдельной горутине с собственным таймаутом
+// fetchTimeout без удержания мьютекса:
+//   - отмена короткого контекста одного вызывающего не обрывает общий fetch и
+//     не отравляет кэш ложным failureCooldown для соседних запросов;
+//   - холодные вызывающие ждут закрытия канала fetchDone ИЛИ отмены своего
+//     ctx.Done() (не зависают бесконечно при деградации сети);
+//   - тёплые конкурентные вызывающие при уже летящем обновлении сразу получают
+//     устаревшие данные без ожидания.
 func (c *Cache) Ensure(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	for {
 		if c.loaded && time.Since(c.fetchedAt) < c.ttl {
@@ -104,53 +114,67 @@ func (c *Cache) Ensure(ctx context.Context) error {
 			return lastErr
 		}
 
-		if c.fetchInFlight {
+		if c.fetchDone != nil {
 			if c.loaded {
 				c.mu.Unlock()
 				return nil
 			}
-			c.cond.Wait() // отпускает mu, реблокирует перед возвратом
-			continue
+			done := c.fetchDone
+			c.mu.Unlock()
+			select {
+			case <-done:
+				c.mu.Lock()
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 
-		c.fetchInFlight = true
+		done := make(chan struct{})
+		c.fetchDone = done
 		c.mu.Unlock()
 
-		// safeFetch гарантирует, что паника внутри FetchFunc не развернёт эту
-		// горутину мимо relock'а ниже: без неё fetchInFlight остался бы true
-		// навсегда, конкурентные Ensure зависли бы в cond.Wait() (холодный
-		// кэш) либо молча никогда не обновлялись бы (тёплый).
-		list, err := safeFetch(ctx, c.fetch)
+		go c.runFetch(done)
 
-		c.mu.Lock()
-		c.fetchInFlight = false
-		if err != nil {
-			c.lastErr = fmt.Errorf("instruments fetch: %w", err)
-			c.lastFailedAt = time.Now()
-			c.cond.Broadcast()
+		select {
+		case <-done:
+			c.mu.Lock()
 			loaded, lastErr := c.loaded, c.lastErr
 			c.mu.Unlock()
 			if loaded {
-				return nil // API недоступен — работаем на устаревшем кэше
+				return nil
 			}
 			return lastErr
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-
-		c.index(list, time.Now())
-		c.lastErr = nil
-		c.lastFailedAt = time.Time{}
-		if len(list) > 0 {
-			// Файл на диске — best-effort кэш: ошибка записи не должна валить
-			// Ensure, раз in-memory индекс уже актуален (следующий успешный
-			// fetch или следующий процесс перезапишет файл снова). Пустой
-			// список index() и так не применяет — сохранять вырожденный
-			// {старый timestamp, []} незачем и вредно (затирает валидный файл).
-			_ = c.saveFileLocked(list)
-		}
-		c.cond.Broadcast()
-		c.mu.Unlock()
-		return nil
 	}
+}
+
+func (c *Cache) runFetch(done chan struct{}) {
+	fetchCtx, cancel := context.WithTimeout(context.Background(), c.fetchTimeout)
+	defer cancel()
+
+	list, err := safeFetch(fetchCtx, c.fetch)
+
+	c.mu.Lock()
+	c.fetchDone = nil
+	if err != nil {
+		c.lastErr = fmt.Errorf("instruments fetch: %w", err)
+		c.lastFailedAt = time.Now()
+		close(done)
+		c.mu.Unlock()
+		return
+	}
+
+	c.index(list, time.Now())
+	c.lastErr = nil
+	c.lastFailedAt = time.Time{}
+	if len(list) > 0 {
+		_ = c.saveFileLocked(list)
+	}
+	close(done)
+	c.mu.Unlock()
 }
 
 // safeFetch запускает fn, превращая панику внутри неё в обычную ошибку, а не

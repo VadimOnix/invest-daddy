@@ -13,7 +13,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const maxRetries = 3
+const (
+	maxRetries         = 3
+	defaultCallTimeout = 20 * time.Second
+)
 
 type Clients struct {
 	Conn        *grpc.ClientConn
@@ -46,7 +49,11 @@ func WithToken(ctx context.Context, token string) context.Context {
 // DialOptions — интерцепторы боевого соединения (без адреса и кредов).
 func DialOptions(appName string) []grpc.DialOption {
 	return []grpc.DialOption{
-		grpc.WithChainUnaryInterceptor(appNameInterceptor(appName), retryInterceptor()),
+		grpc.WithChainUnaryInterceptor(
+			appNameInterceptor(appName),
+			defaultTimeoutInterceptor(defaultCallTimeout),
+			retryInterceptor(),
+		),
 	}
 }
 
@@ -64,6 +71,20 @@ func Dial(endpoint, appName string) (*Clients, error) {
 func appNameInterceptor(appName string) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		ctx = metadata.AppendToOutgoingContext(ctx, "x-app-name", appName)
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+}
+
+// defaultTimeoutInterceptor страхует от бесконечного зависания RPC при
+// полуоткрытом соединении, если вызывающая сторона не задала собственный
+// дедлайн на контексте.
+func defaultTimeoutInterceptor(timeout time.Duration) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
 		return invoker(ctx, method, req, reply, cc, opts...)
 	}
 }

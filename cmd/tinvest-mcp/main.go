@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +24,19 @@ import (
 )
 
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "run HTTP /healthz probe against LISTEN_ADDR and exit")
+	flag.Parse()
+	if *healthcheck {
+		addr := strings.TrimSpace(os.Getenv("LISTEN_ADDR"))
+		if addr == "" {
+			addr = "127.0.0.1:8080"
+		}
+		if err := probeHealthz(addr, 3*time.Second); err != nil {
+			log.Fatalf("healthcheck: %v", err)
+		}
+		return
+	}
+
 	cfg, err := config.Load(os.Getenv)
 	if err != nil {
 		log.Fatalf("config: %v", err)
@@ -48,26 +65,41 @@ func main() {
 		Risk:  risk.NewEngine(cfg, counters, audit),
 	}
 
-	// Прогрев кэша инструментов в фоне: первый реальный запрос модели не должен
-	// платить за 4 последовательных сетевых вызова (Shares/Bonds/Etfs/Currencies).
-	// Ensure сам координирует конкуренцию с этим прогревом (см. internal/instruments) —
-	// параллельный вызов из обработчика не запустит fetch повторно.
-	go func() { _ = h.Cache.Ensure(context.Background()) }()
+	// Прогрев кэша инструментов в фоне с конечным таймаутом: первый запрос
+	// модели не платит за 4 последовательных сетевых вызова.
+	go func() {
+		warmupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := h.Cache.Ensure(warmupCtx); err != nil {
+			log.Printf("instruments warmup: %v", err)
+		}
+	}()
 
-	httpSrv := &http.Server{Addr: cfg.ListenAddr, Handler: server.Handler(cfg, h)}
+	// Ротация audit.jsonl внешним logrotate: SIGHUP переоткрывает файл по пути.
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	go func() {
+		for range hupCh {
+			if err := audit.Reopen(); err != nil {
+				log.Printf("audit reopen on SIGHUP failed: %v", err)
+			} else {
+				log.Printf("audit reopened on SIGHUP: %s", cfg.AuditLogFile)
+			}
+		}
+	}()
+
+	httpSrv := server.NewHTTPServer(cfg, h)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	// shutdownDone закрывается только ПОСЛЕ того, как httpSrv.Shutdown реально
-	// раздренировал in-flight запросы. Без join на нём main() мог бы вернуться
-	// сразу, как только ListenAndServe отпускает listener (что происходит в тот
-	// момент, когда Shutdown его закрывает, а не когда он закончил ждать активные
-	// соединения) — это оборвало бы обработчики на середине, вплоть до
-	// PostLimitOrder между отправкой брокеру и записью ответа в аудит.
+	// раздренировал in-flight запросы.
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
+		signal.Stop(hupCh)
+		close(hupCh)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
@@ -75,10 +107,34 @@ func main() {
 		}
 	}()
 
-	log.Printf("tinvest-mcp %s listening on %s (sandbox=%v, trading=%v)",
-		server.Version, cfg.ListenAddr, cfg.Sandbox, cfg.TradingEnabled)
+	log.Printf("tinvest-mcp %s listening on %s (sandbox=%v, mode=%s)",
+		server.Version, cfg.ListenAddr, cfg.Sandbox, cfg.Mode())
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 	<-shutdownDone
+}
+
+// probeHealthz выполняет локальный HTTP-пробник /healthz (используется флагом
+// -healthcheck внутри distroless-контейнера, где нет curl/wget/sh).
+func probeHealthz(listenAddr string, timeout time.Duration) error {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid listen addr %q: %w", listenAddr, err)
+	}
+	switch host {
+	case "", "0.0.0.0", "::":
+		host = "127.0.0.1"
+	}
+	target := "http://" + net.JoinHostPort(host, port) + "/healthz"
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Get(target)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d from %s", resp.StatusCode, target)
+	}
+	return nil
 }

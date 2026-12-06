@@ -12,7 +12,22 @@ import (
 	"github.com/VadimOnix/invest-daddy/internal/mcptools"
 )
 
-const Version = "0.1.0"
+// Version переопределяется при сборке через -ldflags "-X .../server.Version=...".
+var Version = "0.1.0"
+
+const defaultMaxBodyBytes = 1 << 20 // 1 MiB
+
+// NewHTTPServer создаёт http.Server с безопасными таймаутами заголовков и idle
+// соединений (без WriteTimeout, чтобы не рвать долгоживущие MCP SSE-стримы).
+func NewHTTPServer(cfg *config.Config, h *mcptools.Handlers) *http.Server {
+	return &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           Handler(cfg, h),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+}
 
 // Handler собирает полный HTTP-хендлер: /mcp за auth-middleware.
 func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
@@ -31,9 +46,10 @@ func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 		// висела бы в памяти неограниченно долго после того, как клиент пропал.
 		SessionTimeout: 30 * time.Minute,
 	})
+	mcpProtected := Auth(cfg.MCPSecret, MaxBodyBytes(defaultMaxBodyBytes, streamable))
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", Auth(cfg.MCPSecret, streamable))
-	mux.Handle("/mcp/", Auth(cfg.MCPSecret, streamable))
+	mux.Handle("/mcp", mcpProtected)
+	mux.Handle("/mcp/", mcpProtected)
 	// /healthz — намеренно БЕЗ Auth: контейнерные healthcheck'и (Docker/Coolify)
 	// не имеют доступа к MCP_SECRET. Тело ответа не должно нести ничего из cfg.
 	mux.HandleFunc("/healthz", healthz)
