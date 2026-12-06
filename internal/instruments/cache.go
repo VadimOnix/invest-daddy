@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -224,6 +225,71 @@ func (c *Cache) Resolve(idOrTicker string) (Instrument, bool) {
 		return list[0], true
 	}
 	return Instrument{}, false
+}
+
+// Search ищет инструменты в загруженном кэше по тикеру, UID, FIGI или подстроке
+// названия (без учёта регистра). Точные совпадения тикера/UID идут первыми,
+// затем префиксные по тикеру, затем подстрочные.
+func (c *Cache) Search(query, typ string, filter func(Instrument) bool, limit int) []Instrument {
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 100 {
+		limit = 100
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	typ = strings.ToLower(strings.TrimSpace(typ))
+
+	type scored struct {
+		rank int
+		inst Instrument
+	}
+
+	c.mu.Lock()
+	matches := make([]scored, 0)
+	for _, in := range c.byUID {
+		if typ != "" && !strings.EqualFold(in.Type, typ) {
+			continue
+		}
+		if filter != nil && !filter(in) {
+			continue
+		}
+		if q == "" {
+			matches = append(matches, scored{rank: 3, inst: in})
+			continue
+		}
+		tickerLow := strings.ToLower(in.Ticker)
+		uidLow := strings.ToLower(in.UID)
+		figiLow := strings.ToLower(in.FIGI)
+		nameLow := strings.ToLower(in.Name)
+		switch {
+		case tickerLow == q || uidLow == q || figiLow == q:
+			matches = append(matches, scored{rank: 0, inst: in})
+		case strings.HasPrefix(tickerLow, q):
+			matches = append(matches, scored{rank: 1, inst: in})
+		case strings.Contains(tickerLow, q) || strings.Contains(nameLow, q) || strings.Contains(uidLow, q) || strings.Contains(figiLow, q):
+			matches = append(matches, scored{rank: 2, inst: in})
+		}
+	}
+	c.mu.Unlock()
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].rank != matches[j].rank {
+			return matches[i].rank < matches[j].rank
+		}
+		if matches[i].inst.Ticker != matches[j].inst.Ticker {
+			return matches[i].inst.Ticker < matches[j].inst.Ticker
+		}
+		return matches[i].inst.UID < matches[j].inst.UID
+	})
+
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	out := make([]Instrument, len(matches))
+	for i, m := range matches {
+		out[i] = m.inst
+	}
+	return out
 }
 
 // FetchAll — боевой FetchFunc поверх InstrumentsService (базовые ликвидные бумаги).

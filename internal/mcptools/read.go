@@ -3,6 +3,8 @@ package mcptools
 import (
 	"context"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/VadimOnix/invest-daddy/internal/instruments"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 )
 
@@ -271,13 +274,7 @@ func (h *Handlers) GetLastPrices(ctx context.Context, _ *mcp.CallToolRequest, in
 			lp.Currency = inst.Currency
 			lp.Lot = inst.Lot
 			lp.MinPriceIncrement = inst.MinPriceIncrement
-			if inst.Type == "bond" {
-				if inst.Nominal > 0 && isRUBOrEmpty(inst.NominalCurrency) && isRUBOrEmpty(inst.Currency) {
-					lp.PriceRUB = (lp.Price / 100.0) * inst.Nominal
-				}
-			} else if isRUBOrEmpty(inst.Currency) {
-				lp.PriceRUB = lp.Price
-			}
+			lp.PriceRUB = toRubPrice(lp.Price, inst, true)
 		}
 		out.Prices = append(out.Prices, lp)
 	}
@@ -519,19 +516,256 @@ func (h *Handlers) GetBondDetails(ctx context.Context, _ *mcp.CallToolRequest, i
 	return nil, out, nil
 }
 
+type SearchInstrumentsIn struct {
+	Query           string `json:"query,omitempty" jsonschema:"тикер, uid, figi или подстрока названия (без учёта регистра)"`
+	Type            string `json:"type,omitempty" jsonschema:"фильтр по типу: share, bond, etf, currency"`
+	WhitelistedOnly bool   `json:"whitelisted_only,omitempty" jsonschema:"вернуть только инструменты из INSTRUMENT_WHITELIST"`
+	Limit           int    `json:"limit,omitempty" jsonschema:"максимум результатов (по умолчанию 20, максимум 100)"`
+}
+
+type InstrumentInfoOut struct {
+	UID               string  `json:"uid"`
+	FIGI              string  `json:"figi,omitempty"`
+	Ticker            string  `json:"ticker"`
+	ClassCode         string  `json:"class_code,omitempty"`
+	Name              string  `json:"name"`
+	Type              string  `json:"type"`
+	Currency          string  `json:"currency"`
+	Lot               int32   `json:"lot"`
+	MinPriceIncrement float64 `json:"min_price_increment"`
+	Nominal           float64 `json:"nominal,omitempty"`
+	NominalCurrency   string  `json:"nominal_currency,omitempty"`
+	AciValue          float64 `json:"aci_value,omitempty"`
+	Whitelisted       bool    `json:"whitelisted"`
+}
+
+type SearchInstrumentsOut struct {
+	Instruments []InstrumentInfoOut `json:"instruments"`
+}
+
+func (h *Handlers) SearchInstruments(ctx context.Context, _ *mcp.CallToolRequest, in SearchInstrumentsIn) (*mcp.CallToolResult, SearchInstrumentsOut, error) {
+	if err := h.Cache.Ensure(ctx); err != nil {
+		return nil, SearchInstrumentsOut{}, fmt.Errorf("instrument cache unavailable: %w", err)
+	}
+	var filter func(instruments.Instrument) bool
+	if in.WhitelistedOnly {
+		filter = func(inst instruments.Instrument) bool {
+			return h.Cfg.InWhitelist(inst.UID) || h.Cfg.InWhitelist(inst.Ticker)
+		}
+	}
+	found := h.Cache.Search(in.Query, in.Type, filter, in.Limit)
+	out := SearchInstrumentsOut{Instruments: make([]InstrumentInfoOut, 0, len(found))}
+	for _, inst := range found {
+		out.Instruments = append(out.Instruments, InstrumentInfoOut{
+			UID:               inst.UID,
+			FIGI:              inst.FIGI,
+			Ticker:            inst.Ticker,
+			ClassCode:         inst.ClassCode,
+			Name:              inst.Name,
+			Type:              inst.Type,
+			Currency:          inst.Currency,
+			Lot:               inst.Lot,
+			MinPriceIncrement: inst.MinPriceIncrement,
+			Nominal:           inst.Nominal,
+			NominalCurrency:   inst.NominalCurrency,
+			AciValue:          inst.AciValue,
+			Whitelisted:       h.Cfg.InWhitelist(inst.UID) || h.Cfg.InWhitelist(inst.Ticker),
+		})
+	}
+	return nil, out, nil
+}
+
+type GetOrderBookIn struct {
+	InstrumentID string `json:"instrument_id" jsonschema:"uid или тикер инструмента"`
+	Depth        int32  `json:"depth,omitempty" jsonschema:"глубина стакана (округляется к 1, 10, 20, 30, 40 или 50; по умолчанию 10)"`
+}
+
+type OrderBookLevelOut struct {
+	Price    float64 `json:"price"`
+	PriceRUB float64 `json:"price_rub,omitempty"`
+	Lots     int64   `json:"lots"`
+}
+
+type GetOrderBookOut struct {
+	UID               string              `json:"uid"`
+	Ticker            string              `json:"ticker,omitempty"`
+	Type              string              `json:"type,omitempty"`
+	Currency          string              `json:"currency,omitempty"`
+	Lot               int32               `json:"lot,omitempty"`
+	MinPriceIncrement float64             `json:"min_price_increment,omitempty"`
+	Depth             int32               `json:"depth"`
+	LastPrice         float64             `json:"last_price,omitempty"`
+	LastPriceRUB      float64             `json:"last_price_rub,omitempty"`
+	LimitUp           float64             `json:"limit_up,omitempty"`
+	LimitDown         float64             `json:"limit_down,omitempty"`
+	Bids              []OrderBookLevelOut `json:"bids"`
+	Asks              []OrderBookLevelOut `json:"asks"`
+}
+
+func snapOrderBookDepth(d int32) int32 {
+	switch {
+	case d <= 0:
+		return 10
+	case d == 1:
+		return 1
+	case d <= 10:
+		return 10
+	case d <= 20:
+		return 20
+	case d <= 30:
+		return 30
+	case d <= 40:
+		return 40
+	default:
+		return 50
+	}
+}
+
+func toRubPrice(rawPrice float64, inst instruments.Instrument, resolved bool) float64 {
+	if !resolved || rawPrice == 0 {
+		return 0
+	}
+	if inst.Type == "bond" {
+		if inst.Nominal > 0 && isRUBOrEmpty(inst.NominalCurrency) && isRUBOrEmpty(inst.Currency) {
+			return math.Round((rawPrice/100.0)*inst.Nominal*1e6) / 1e6
+		}
+		return 0
+	}
+	if isRUBOrEmpty(inst.Currency) {
+		return rawPrice
+	}
+	return 0
+}
+
+func (h *Handlers) GetOrderBook(ctx context.Context, _ *mcp.CallToolRequest, in GetOrderBookIn) (*mcp.CallToolResult, GetOrderBookOut, error) {
+	_ = h.Cache.Ensure(ctx)
+	uid := in.InstrumentID
+	inst, resolved := h.Cache.Resolve(in.InstrumentID)
+	if resolved {
+		uid = inst.UID
+	}
+	depth := snapOrderBookDepth(in.Depth)
+	resp, err := h.CL.MarketData.GetOrderBook(h.roCtx(ctx), &investapi.GetOrderBookRequest{
+		InstrumentId: proto.String(uid),
+		Depth:        depth,
+	})
+	if err != nil {
+		return nil, GetOrderBookOut{}, err
+	}
+	if !resolved && resp.GetInstrumentUid() != "" {
+		inst, resolved = h.Cache.Resolve(resp.GetInstrumentUid())
+	}
+	outUID := resp.GetInstrumentUid()
+	if outUID == "" {
+		outUID = uid
+	}
+	lastPrice := tinvest.QuotationToFloat(resp.GetLastPrice())
+	out := GetOrderBookOut{
+		UID:          outUID,
+		Depth:        resp.GetDepth(),
+		LastPrice:    lastPrice,
+		LastPriceRUB: toRubPrice(lastPrice, inst, resolved),
+		LimitUp:      tinvest.QuotationToFloat(resp.GetLimitUp()),
+		LimitDown:    tinvest.QuotationToFloat(resp.GetLimitDown()),
+		Bids:         make([]OrderBookLevelOut, 0, len(resp.GetBids())),
+		Asks:         make([]OrderBookLevelOut, 0, len(resp.GetAsks())),
+	}
+	if resolved {
+		out.Ticker = inst.Ticker
+		out.Type = inst.Type
+		out.Currency = inst.Currency
+		out.Lot = inst.Lot
+		out.MinPriceIncrement = inst.MinPriceIncrement
+	}
+	for _, b := range resp.GetBids() {
+		p := tinvest.QuotationToFloat(b.GetPrice())
+		out.Bids = append(out.Bids, OrderBookLevelOut{
+			Price: p, PriceRUB: toRubPrice(p, inst, resolved), Lots: b.GetQuantity(),
+		})
+	}
+	for _, a := range resp.GetAsks() {
+		p := tinvest.QuotationToFloat(a.GetPrice())
+		out.Asks = append(out.Asks, OrderBookLevelOut{
+			Price: p, PriceRUB: toRubPrice(p, inst, resolved), Lots: a.GetQuantity(),
+		})
+	}
+	return nil, out, nil
+}
+
+type TradingStatusOut struct {
+	Mode                      string   `json:"mode"` // disabled | paper | live
+	Sandbox                   bool     `json:"sandbox"`
+	TradingAllowed            bool     `json:"trading_allowed"`
+	Reason                    string   `json:"reason,omitempty"`
+	AllowedAccountID          string   `json:"allowed_account_id,omitempty"`
+	Whitelist                 []string `json:"whitelist"`
+	MaxOrderRUB               float64  `json:"max_order_rub"`
+	MaxPositionShare          float64  `json:"max_position_share"`
+	MaxOrdersPerDay           int      `json:"max_orders_per_day"`
+	MaxTurnoverPerDayRUB      float64  `json:"max_turnover_per_day_rub"`
+	CommissionBps             float64  `json:"commission_bps"`
+	OrdersUsedToday           int      `json:"orders_used_today"`
+	OrdersRemainingToday      int      `json:"orders_remaining_today"`
+	TurnoverUsedTodayRUB      float64  `json:"turnover_used_today_rub"`
+	TurnoverRemainingTodayRUB float64  `json:"turnover_remaining_today_rub"`
+}
+
+func (h *Handlers) GetTradingStatus(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, TradingStatusOut, error) {
+	allowed, reason := h.Cfg.TradingAllowed()
+	wl := make([]string, 0, len(h.Cfg.Whitelist))
+	for k := range h.Cfg.Whitelist {
+		wl = append(wl, k)
+	}
+	sort.Strings(wl)
+
+	ordersUsed, turnoverUsed := h.Risk.TodayUsage()
+	ordersRem := h.Cfg.MaxOrdersPerDay - ordersUsed
+	if ordersRem < 0 {
+		ordersRem = 0
+	}
+	turnoverRem := h.Cfg.MaxTurnoverPerDay - turnoverUsed
+	if turnoverRem < 0 {
+		turnoverRem = 0
+	}
+
+	return nil, TradingStatusOut{
+		Mode:                      h.Cfg.Mode(),
+		Sandbox:                   h.Cfg.Sandbox,
+		TradingAllowed:            allowed,
+		Reason:                    reason,
+		AllowedAccountID:          h.Cfg.AllowedTradeAccountID,
+		Whitelist:                 wl,
+		MaxOrderRUB:               h.Cfg.MaxOrderRUB,
+		MaxPositionShare:          h.Cfg.MaxPositionShare,
+		MaxOrdersPerDay:           h.Cfg.MaxOrdersPerDay,
+		MaxTurnoverPerDayRUB:      h.Cfg.MaxTurnoverPerDay,
+		CommissionBps:             h.Cfg.CommissionBps,
+		OrdersUsedToday:           ordersUsed,
+		OrdersRemainingToday:      ordersRem,
+		TurnoverUsedTodayRUB:      turnoverUsed,
+		TurnoverRemainingTodayRUB: turnoverRem,
+	}, nil
+}
+
 // RegisterRead вешает read-инструменты на MCP-сервер (RO-токен).
 func RegisterRead(s *mcp.Server, h *Handlers) {
-	mcp.AddTool(s, &mcp.Tool{Name: "list_accounts",
+	roAnn := &mcp.ToolAnnotations{ReadOnlyHint: true}
+	mcp.AddTool(s, &mcp.Tool{Name: "list_accounts", Annotations: roAnn,
 		Description: "Список счетов владельца токена: id, название, тип, статус, уровень доступа."}, h.ListAccounts)
-	mcp.AddTool(s, &mcp.Tool{Name: "get_portfolio",
+	mcp.AddTool(s, &mcp.Tool{Name: "get_portfolio", Annotations: roAnn,
 		Description: "Портфель по счёту: позиции с тикерами и названиями, стоимость, доли, агрегация по классам активов."}, h.GetPortfolio)
-	mcp.AddTool(s, &mcp.Tool{Name: "get_positions",
-		Description: "Остатки по счёту: свободные деньги по валютам и бумаги (balance/blocked, в штуках)."}, h.GetPositions)
-	mcp.AddTool(s, &mcp.Tool{Name: "get_last_prices",
-		Description: "Последние цены по списку uid инструментов. Для облигаций цена — в процентах номинала, " +
-			"НЕ подставлять её в post_limit_order напрямую."}, h.GetLastPrices)
-	mcp.AddTool(s, &mcp.Tool{Name: "get_operations",
-		Description: "Операции по счёту за период с курсорной пагинацией (has_next/next_cursor)."}, h.GetOperations)
-	mcp.AddTool(s, &mcp.Tool{Name: "get_bond_details",
-		Description: "Паспорт облигации: номинал, НКД, погашение, амортизация, будущие купоны."}, h.GetBondDetails)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_positions", Annotations: roAnn,
+		Description: "Остатки по счёту: свободные и заблокированные деньги по валютам и бумаги (balance/blocked в штуках, лотность)."}, h.GetPositions)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_last_prices", Annotations: roAnn,
+		Description: "Последние цены по списку uid или тикеров инструментов. Для облигаций поле price — в % номинала, а price_rub — уже пересчитанная цена в рублях."}, h.GetLastPrices)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_order_book", Annotations: roAnn,
+		Description: "Биржевой стакан (bids/asks в лотах, спред, лимиты цен) по uid или тикеру инструмента."}, h.GetOrderBook)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_operations", Annotations: roAnn,
+		Description: "Операции по счёту за период с курсорной пагинацией (тикер, валюта, сумма, количество, комиссия)."}, h.GetOperations)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_bond_details", Annotations: roAnn,
+		Description: "Паспорт облигации по uid или тикеру: номинал, валюта, НКД, погашение, оферта, амортизация, будущие купоны."}, h.GetBondDetails)
+	mcp.AddTool(s, &mcp.Tool{Name: "search_instruments", Annotations: roAnn,
+		Description: "Поиск инструментов в кэше справочника по тикеру, uid, figi или названию: возвращает uid, лотность, шаг цены, валюту и признак whitelist."}, h.SearchInstruments)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_trading_status", Annotations: roAnn,
+		Description: "Текущий режим торговли (disabled/paper/live), статус kill switch, разрешённый счёт, whitelist, риск-лимиты и остаток дневного бюджета."}, h.GetTradingStatus)
 }

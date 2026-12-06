@@ -95,6 +95,14 @@ func NewEngine(cfg *config.Config, counters *CounterStore, audit *Audit) *Engine
 // Audit возвращает аудит-лог для событий вне CheckOrder (тела заявок и ответов).
 func (e *Engine) Audit() *Audit { return e.audit }
 
+// TodayUsage возвращает текущий дневной расход лимитов (число заявок и оборот в ₽).
+func (e *Engine) TodayUsage() (orders int, turnover float64) {
+	if e == nil || e.counters == nil {
+		return 0, 0
+	}
+	return e.counters.Get(e.today())
+}
+
 // Reservation — забронированное место в дневных счётчиках, выданное
 // успешным CheckOrder. Release идемпотентен (можно звать сколько угодно раз,
 // эффект применяется один раз). Контракт для вызывающей стороны (Task 9):

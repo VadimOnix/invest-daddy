@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,27 +16,17 @@ import (
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 )
 
-// tradeMu сериализует ВЕСЬ путь "снапшот → риск-проверка → отправка
-// брокеру → фиксация/откат" для post_limit_order и cancel_order.
-//
-// MCP-клиент диспетчеризирует tools/call асинхронно: без сериализации два
-// параллельных post_limit_order на пересекающийся инструмент читают ОДИН и
-// тот же снапшот позиций ДО того, как любой из них дошёл до брокера, и оба
-// независимо проходят проверку шорта/кэша по уже устаревшим на момент
-// реального исполнения данным — это реальный двойной шорт или двойная
-// трата денег у брокера, а не просто гонка за дневным лимитом:
-// CounterStore.Reserve (см. risk.Engine.CheckOrder) атомарно защищает
-// ТОЛЬКО дневные счётчики, а не консистентность самого снапшота позиций
-// между чтением и отправкой заявки.
-//
-// Пакетная переменная, а не поле Handlers: на процесс приходится ровно один
-// торговый счёт/подключение к брокеру (ALLOWED_TRADE_ACCOUNT_ID — единственный
-// разрешённый), поэтому сериализация на уровне пакета корректна и не
-// создаёт ложных пересечений между гипотетически независимыми Handlers.
-var tradeMu sync.Mutex
-
 func (h *Handlers) tradeCtx(ctx context.Context) context.Context {
 	return tinvest.WithToken(ctx, h.Cfg.TradeToken())
+}
+
+// orderReadCtx использует TRADE-токен, если он настроен, иначе фолбэчит на
+// RO-токен (например, в PAPER_TRADING режиме без торгового токена).
+func (h *Handlers) orderReadCtx(ctx context.Context) context.Context {
+	if tok := h.Cfg.TradeToken(); tok != "" {
+		return tinvest.WithToken(ctx, tok)
+	}
+	return h.roCtx(ctx)
 }
 
 // guardAccount — обязательная первая проверка каждого торгового хендлера:
@@ -267,9 +256,9 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		}
 	}
 
-	// Сериализация снапшота и отправки заявки — см. doc-комментарий tradeMu.
-	tradeMu.Lock()
-	defer tradeMu.Unlock()
+	// Сериализация снапшота и отправки заявки — см. Handlers.tradeMu.
+	h.tradeMu.Lock()
+	defer h.tradeMu.Unlock()
 
 	snap, err := h.buildSnapshot(ctx, in.AccountID)
 	if err != nil {
@@ -301,6 +290,25 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		// 1000 ₽ превратились бы в лимит 1000% номинала). Для акций/валют это
 		// поле не имеет альтернативного смысла, так что ставим его безусловно.
 		PriceType: investapi.PriceType_PRICE_TYPE_CURRENCY,
+	}
+
+	// Paper-режим (Этап 2): заявка прошла реальный снапшот, риск-движок и
+	// зарезервировала дневные счётчики, но вместо отправки брокеру пишется в
+	// аудит-лог как симуляция.
+	if h.Cfg.PaperTrading {
+		if logErr := h.Risk.Audit().Log("order_paper", req); logErr != nil {
+			_ = res.Release()
+			return nil, PostLimitOrderOut{}, fmt.Errorf("audit unavailable, paper order refused: %w", logErr)
+		}
+		return nil, PostLimitOrderOut{
+			OrderID:             "paper-" + key,
+			IdempotencyKey:      key,
+			Status:              "PAPER_SIMULATED",
+			Message:             "paper mode: order passed risk checks and was logged without sending to broker",
+			LotsRequested:       in.Lots,
+			LotsExecuted:        0,
+			TotalOrderAmountRUB: res.Sum,
+		}, nil
 	}
 
 	// Аудит запроса ДО отправки брокеру: без следа в аудите — не торгуем.
@@ -391,10 +399,16 @@ func (h *Handlers) CancelOrder(ctx context.Context, _ *mcp.CallToolRequest, in C
 	}
 
 	// Сериализовано с post_limit_order: отмена мутирует заблокированные
-	// брокером лоты/деньги, от которых зависит снапшот параллельной заявки
-	// (см. doc-комментарий tradeMu).
-	tradeMu.Lock()
-	defer tradeMu.Unlock()
+	// брокером лоты/деньги, от которых зависит снапшот параллельной заявки.
+	h.tradeMu.Lock()
+	defer h.tradeMu.Unlock()
+
+	if h.Cfg.PaperTrading {
+		if logErr := h.Risk.Audit().Log("order_cancel_paper", in); logErr != nil {
+			return nil, CancelOrderOut{}, fmt.Errorf("audit unavailable, cancel refused: %w", logErr)
+		}
+		return nil, CancelOrderOut{CancelledAt: time.Now().UTC().Format(time.RFC3339)}, nil
+	}
 
 	// Fail-closed: тот же принцип, что и для order_post — без следа в
 	// аудите отмену не выполняем.
@@ -459,7 +473,7 @@ func (h *Handlers) GetOrders(ctx context.Context, _ *mcp.CallToolRequest, in Get
 		return nil, GetOrdersOut{}, err
 	}
 	_ = h.Cache.Ensure(ctx) // best effort: деградация без кэша — заявки без тикеров
-	resp, err := h.CL.Orders.GetOrders(h.tradeCtx(ctx), &investapi.GetOrdersRequest{AccountId: in.AccountID})
+	resp, err := h.CL.Orders.GetOrders(h.orderReadCtx(ctx), &investapi.GetOrdersRequest{AccountId: in.AccountID})
 	if err != nil {
 		return nil, GetOrdersOut{}, err
 	}
@@ -480,30 +494,35 @@ func (h *Handlers) GetOrderState(ctx context.Context, _ *mcp.CallToolRequest, in
 		return nil, OrderOut{}, err
 	}
 	_ = h.Cache.Ensure(ctx) // best effort
-	resp, err := h.CL.Orders.GetOrderState(h.tradeCtx(ctx), &investapi.GetOrderStateRequest{AccountId: in.AccountID, OrderId: in.OrderID})
+	resp, err := h.CL.Orders.GetOrderState(h.orderReadCtx(ctx), &investapi.GetOrderStateRequest{AccountId: in.AccountID, OrderId: in.OrderID})
 	if err != nil {
 		return nil, OrderOut{}, err
 	}
 	return nil, h.mapOrderState(resp), nil
 }
 
-// RegisterTrade вешает торговые инструменты на MCP-сервер. Заявки и их
-// статусы идут через TRADE-токен, снапшот для риск-проверки — через RO
-// (см. buildSnapshot). Ограничение по счёту и все риск-лимиты — на стороне
-// сервера и не могут быть обойдены со стороны модели/промпта.
+func boolPtr(v bool) *bool { return &v }
+
+// RegisterTrade вешает торговые инструменты на MCP-сервер. Заявки идут через
+// TRADE-токен, снапшот для риск-проверки — через RO (см. buildSnapshot).
+// Ограничение по счёту и все риск-лимиты — на стороне сервера и не могут быть
+// обойдены со стороны модели/промпта.
 func RegisterTrade(s *mcp.Server, h *Handlers) {
+	roAnn := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	mcp.AddTool(s, &mcp.Tool{Name: "post_limit_order",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false},
 		Description: "Выставить ЛИМИТНУЮ заявку. lots — количество ЛОТОВ (не штук). " +
-			"Риск-лимиты (сумма заявки, дневные лимиты числа заявок и оборота, доля позиции в портфеле, запрет шортов) " +
-			"проверяются на сервере и не могут быть обойдены моделью. idempotency_key возвращается в ответе — " +
+			"Риск-лимиты (сумма заявки с учётом НКД, шаг цены, дневные лимиты числа заявок и оборота, доля позиции с учётом открытых лимиток, запрет шортов и буфер комиссии) " +
+			"проверяются на сервере и не могут быть обойдены моделью. В режиме PAPER_TRADING=true заявка симулируется и пишется в аудит без отправки брокеру. idempotency_key возвращается в ответе — " +
 			"в том числе когда результат помечен как ошибка при неоднозначном исходе (таймаут/недоступность брокера): " +
 			"в этом случае повторный вызов с тем же ключом безопасен от дублирования заявки. Важно: сам повтор " +
 			"(включая намеренный ретрай с тем же ключом) расходует ОТДЕЛЬНЫЙ дневной лимит числа заявок — " +
 			"сервер не восстанавливает лимит за уже подтверждённые попытки."}, h.PostLimitOrder)
 	mcp.AddTool(s, &mcp.Tool{Name: "cancel_order",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: true},
 		Description: "Отменить активную заявку по счёту и её идентификатору."}, h.CancelOrder)
-	mcp.AddTool(s, &mcp.Tool{Name: "get_orders",
+	mcp.AddTool(s, &mcp.Tool{Name: "get_orders", Annotations: roAnn,
 		Description: "Список активных заявок по счёту."}, h.GetOrders)
-	mcp.AddTool(s, &mcp.Tool{Name: "get_order_state",
+	mcp.AddTool(s, &mcp.Tool{Name: "get_order_state", Annotations: roAnn,
 		Description: "Статус одной заявки по счёту и идентификатору."}, h.GetOrderState)
 }

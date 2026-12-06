@@ -24,6 +24,7 @@ type Config struct {
 
 	AllowedTradeAccountID string
 	TradingEnabled        bool
+	PaperTrading          bool
 	KillSwitchFile        string
 	Whitelist             map[string]struct{}
 
@@ -54,6 +55,10 @@ func Load(getenv func(string) string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	paperTrading, err := parseBool(getenv("PAPER_TRADING"), "PAPER_TRADING", false)
+	if err != nil {
+		return nil, err
+	}
 
 	c := &Config{
 		ListenAddr:            get("LISTEN_ADDR", "127.0.0.1:8080"),
@@ -64,6 +69,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		TokenSandbox:          strings.TrimSpace(getenv("TINVEST_TOKEN_SANDBOX")),
 		AllowedTradeAccountID: strings.TrimSpace(getenv("ALLOWED_TRADE_ACCOUNT_ID")),
 		TradingEnabled:        tradingEnabled,
+		PaperTrading:          paperTrading,
 		KillSwitchFile:        get("KILL_SWITCH_FILE", "./data/killswitch"),
 		CacheDir:              get("CACHE_DIR", "./data"),
 		AuditLogFile:          get("AUDIT_LOG_FILE", "./data/audit.jsonl"),
@@ -120,12 +126,20 @@ func Load(getenv func(string) string) (*Config, error) {
 	} else if c.TokenRO == "" {
 		return nil, fmt.Errorf("TINVEST_TOKEN_RO is required")
 	}
+	if c.TradingEnabled && c.PaperTrading {
+		return nil, fmt.Errorf("TRADING_ENABLED and PAPER_TRADING are mutually exclusive")
+	}
 	if c.TradingEnabled {
 		if c.TradeToken() == "" {
 			return nil, fmt.Errorf("TRADING_ENABLED requires a trade token")
 		}
 		if c.AllowedTradeAccountID == "" {
 			return nil, fmt.Errorf("TRADING_ENABLED requires ALLOWED_TRADE_ACCOUNT_ID")
+		}
+	}
+	if c.PaperTrading {
+		if c.AllowedTradeAccountID == "" {
+			return nil, fmt.Errorf("PAPER_TRADING requires ALLOWED_TRADE_ACCOUNT_ID")
 		}
 	}
 	return c, nil
@@ -181,9 +195,20 @@ func (c *Config) InWhitelist(idOrTicker string) bool {
 	return false
 }
 
+func (c *Config) Mode() string {
+	switch {
+	case c.TradingEnabled:
+		return "live"
+	case c.PaperTrading:
+		return "paper"
+	default:
+		return "disabled"
+	}
+}
+
 // TradingAllowed — динамические условия (вызывается на каждый торговый запрос).
 func (c *Config) TradingAllowed() (bool, string) {
-	if !c.TradingEnabled {
+	if !c.TradingEnabled && !c.PaperTrading {
 		return false, "trading disabled by TRADING_ENABLED"
 	}
 	if len(c.Whitelist) == 0 {
