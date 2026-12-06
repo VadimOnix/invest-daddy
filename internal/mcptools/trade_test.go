@@ -1077,3 +1077,61 @@ func TestPaperTradingTracksVirtualCashAndPositionShareAcrossOrders(t *testing.T)
 		t.Fatalf("paper buy after cancelling previous paper order must pass: %v", err)
 	}
 }
+
+func TestPaperTradingDuplicateIdempotencyKeyRejectsAndReleasesSlot(t *testing.T) {
+	f := tradeFake(t)
+	h, _, counters := tradeDepsWithEnv(t, f, map[string]string{
+		"TRADING_ENABLED":     "false",
+		"PAPER_TRADING":       "true",
+		"TINVEST_TOKEN_TRADE": "",
+		"MAX_ORDERS_PER_DAY":  "2",
+	})
+
+	key := "dup-paper-key-1"
+	// Первая заявка на 2 лота (5 000 ₽) проходит.
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) {
+		in.IdempotencyKey = key
+		in.Lots = 2
+	})); err != nil {
+		t.Fatalf("first paper order must pass: %v", err)
+	}
+
+	// Повтор с тем же idempotency_key (даже с другим lots=1) обязан быть отклонён как дубль,
+	// освободить дневной слот и НЕ затереть размер первой paper-заявки!
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn(func(in *PostLimitOrderIn) {
+		in.IdempotencyKey = key
+		in.Lots = 1
+	})); err == nil {
+		t.Fatal("duplicate idempotency_key in paper mode must be rejected")
+	}
+
+	orders, turnover := counters.Get(today())
+	if orders != 1 || turnover != 5000 {
+		t.Errorf("duplicate paper retry must release its slot: got orders=%d turnover=%v, want 1/5000", orders, turnover)
+	}
+
+	_, st, err := h.GetOrderState(context.Background(), nil, GetOrderStateIn{AccountID: "acc-exp", OrderID: "paper-" + key})
+	if err != nil || st.LotsRequested != 2 {
+		t.Errorf("original paper order must remain intact (LotsRequested=2): got %+v err=%v", st, err)
+	}
+}
+
+func TestSnapshotSkipsUncachedForeignBuyOrderWithEmptyTopLevelCurrency(t *testing.T) {
+	f := tradeFake(t)
+	// Иностранная активная заявка: OrderState.Currency пуст, но InitialSecurityPrice в USD,
+	// а сам инструмент отсутствует в RUB-кэше — не должна валить buildSnapshot.
+	f.GetOrdersFunc = func(context.Context, *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
+		return &investapi.GetOrdersResponse{Orders: []*investapi.OrderState{{
+			OrderId:               "usd-ord",
+			InstrumentUid:         "uid-uncached-foreign",
+			Direction:             investapi.OrderDirection_ORDER_DIRECTION_BUY,
+			ExecutionReportStatus: investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_NEW,
+			LotsRequested:         1,
+			InitialSecurityPrice:  money("usd", 150),
+		}}}, nil
+	}
+	h, _, _ := tradeDeps(t, f)
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, buyIn()); err != nil {
+		t.Fatalf("uncached foreign active order must be skipped cleanly, got: %v", err)
+	}
+}

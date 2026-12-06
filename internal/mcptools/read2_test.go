@@ -3,10 +3,12 @@ package mcptools
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/VadimOnix/invest-daddy/internal/instruments"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest/tinvesttest"
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
@@ -528,5 +530,25 @@ func TestReadToolsEdgeCasesEmptyAccountsPerpetualBondAndOrderRange(t *testing.T)
 	}
 	if ob.LimitUpRUB != 1050 || ob.LimitDownRUB != 950 || ob.MinPriceIncrementRUB != 0.1 {
 		t.Errorf("expected LimitUpRUB=1050 LimitDownRUB=950 MinPriceIncrementRUB=0.1, got %+v", ob)
+	}
+}
+
+func TestSearchInstrumentsAmbiguousTickerNotMarkedWhitelistedWithoutUID(t *testing.T) {
+	f := &tinvesttest.Fake{}
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{"INSTRUMENT_WHITELIST": "DUP"})
+	h.Cache = instruments.New(filepath.Join(t.TempDir(), "dup.json"), 24*time.Hour,
+		func(context.Context) ([]instruments.Instrument, error) {
+			return []instruments.Instrument{
+				{UID: "uid-dup1", Ticker: "DUP", Name: "Dup 1", Lot: 1, Currency: "rub", Type: "share"},
+				{UID: "uid-dup2", Ticker: "DUP", Name: "Dup 2", Lot: 1, Currency: "rub", Type: "share"},
+			}, nil
+		})
+
+	_, res, err := h.SearchInstruments(context.Background(), nil, SearchInstrumentsIn{Query: "DUP", WhitelistedOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Instruments) != 0 {
+		t.Errorf("ambiguous ticker whitelisted only by ticker name must not report whitelisted=true: %+v", res.Instruments)
 	}
 }
