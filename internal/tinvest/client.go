@@ -3,6 +3,9 @@ package tinvest
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	_ "embed"
+	"fmt"
 	"time"
 
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
@@ -12,6 +15,9 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
+
+//go:embed russian_trusted_root_ca.pem
+var russianTrustedRootCAPEM []byte
 
 const (
 	maxRetries         = 3
@@ -59,10 +65,32 @@ func DialOptions(appName string) []grpc.DialOption {
 	}
 }
 
+// TLSConfig формирует TLS-конфигурацию клиента: системный пул корневых CA
+// плюс официальный корневой сертификат НУЦ Минцифры РФ (Russian Trusted Root CA),
+// которым подписаны боевой и песочный эндпоинты *.tbank.ru (отсутствует в
+// базовых Linux/distroless образах).
+func TLSConfig() (*tls.Config, error) {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(russianTrustedRootCAPEM) {
+		return nil, fmt.Errorf("tinvest: failed to append embedded Russian Trusted Root CA")
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+	}, nil
+}
+
 // Dial открывает TLS-соединение к эндпоинту T-Invest.
 func Dial(endpoint, appName string) (*Clients, error) {
+	tlsCfg, err := TLSConfig()
+	if err != nil {
+		return nil, err
+	}
 	opts := append(DialOptions(appName),
-		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})))
+		grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
 	conn, err := grpc.NewClient(endpoint, opts...)
 	if err != nil {
 		return nil, err
