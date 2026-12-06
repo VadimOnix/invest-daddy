@@ -41,12 +41,12 @@ func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 		// SDK видит loopback-адрес TCP-соединения вместе с публичным Host-заголовком,
 		// приходящим через Cloudflare Tunnel, трактует это как DNS rebinding и
 		// отвечает 403 на любой (в т.ч. корректно аутентифицированный) запрос.
-		DisableLocalhostProtection: true,
-		// Ограничивает утечку сессий долгоживущего процесса: без TTL сессия
-		// висела бы в памяти неограниченно долго после того, как клиент пропал.
-		SessionTimeout: 30 * time.Minute,
+		DisableLocalhostProtection:   true,
+		SessionTimeout:               30 * time.Minute,
+		MaxRequestBodyBytes:          defaultMaxBodyBytes,
+		PropagateRequestCancellation: true,
 	})
-	mcpProtected := Auth(cfg.MCPSecret, MaxBodyBytes(defaultMaxBodyBytes, streamable))
+	mcpProtected := Auth(cfg.MCPSecret, PostReadDeadline(30*time.Second, streamable))
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpProtected)
 	mux.Handle("/mcp/", mcpProtected)
@@ -64,11 +64,15 @@ type healthzBody struct {
 // healthz — неаутентифицированный liveness-пробник. Отвечает только статикой
 // (статус + версия сборки), никаких данных из config.Config.
 func healthz(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	_ = json.NewEncoder(w).Encode(healthzBody{Status: "ok", Version: Version})
 }

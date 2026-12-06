@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -65,12 +66,18 @@ func main() {
 		Risk:  risk.NewEngine(cfg, counters, audit),
 	}
 
-	// Прогрев кэша инструментов в фоне с конечным таймаутом: первый запрос
-	// модели не платит за 4 последовательных сетевых вызова.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var bgWG sync.WaitGroup
+
+	// Прогрев кэша инструментов в фоне с конечным таймаутом и отменой при SIGTERM.
+	bgWG.Add(1)
 	go func() {
-		warmupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer bgWG.Done()
+		warmupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if err := h.Cache.Ensure(warmupCtx); err != nil {
+		if err := h.Cache.Ensure(warmupCtx); err != nil && ctx.Err() == nil {
 			log.Printf("instruments warmup: %v", err)
 		}
 	}()
@@ -78,7 +85,9 @@ func main() {
 	// Ротация audit.jsonl внешним logrotate: SIGHUP переоткрывает файл по пути.
 	hupCh := make(chan os.Signal, 1)
 	signal.Notify(hupCh, syscall.SIGHUP)
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		for range hupCh {
 			if err := audit.Reopen(); err != nil {
 				log.Printf("audit reopen on SIGHUP failed: %v", err)
@@ -89,22 +98,22 @@ func main() {
 	}()
 
 	httpSrv := server.NewHTTPServer(cfg, h)
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
-	// shutdownDone закрывается только ПОСЛЕ того, как httpSrv.Shutdown реально
-	// раздренировал in-flight запросы.
+	// shutdownDone закрывается только ПОСЛЕ того, как httpSrv.Shutdown и
+	// активная торговая секция (WaitIdle) завершились — чтобы defer cl.Conn.Close()
+	// и defer audit.Close() никогда не оборвали PostLimitOrder посередине.
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
 		signal.Stop(hupCh)
 		close(hupCh)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("shutdown: %v", err)
 		}
+		h.WaitIdle(shutdownCtx)
 	}()
 
 	log.Printf("tinvest-mcp %s listening on %s (sandbox=%v, mode=%s)",
@@ -113,21 +122,34 @@ func main() {
 		log.Fatal(err)
 	}
 	<-shutdownDone
+	bgWG.Wait()
+}
+
+func normalizeProbeHost(host string) string {
+	switch host {
+	case "", "0.0.0.0":
+		return "127.0.0.1"
+	case "::":
+		return "::1"
+	default:
+		return host
+	}
 }
 
 // probeHealthz выполняет локальный HTTP-пробник /healthz (используется флагом
-// -healthcheck внутри distroless-контейнера, где нет curl/wget/sh).
+// -healthcheck внутри distroless-контейнера, где нет curl/wget/sh), в обход
+// любых переменных HTTP_PROXY окружения.
 func probeHealthz(listenAddr string, timeout time.Duration) error {
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return fmt.Errorf("invalid listen addr %q: %w", listenAddr, err)
 	}
-	switch host {
-	case "", "0.0.0.0", "::":
-		host = "127.0.0.1"
-	}
+	host = normalizeProbeHost(host)
 	target := "http://" + net.JoinHostPort(host, port) + "/healthz"
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	resp, err := client.Get(target)
 	if err != nil {
 		return err

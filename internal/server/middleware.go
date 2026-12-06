@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/subtle"
 	"net/http"
+	"time"
 )
 
 // Auth пускает дальше только запросы с точным Authorization: Bearer <secret>.
@@ -20,12 +21,12 @@ func Auth(secret string, next http.Handler) http.Handler {
 	})
 }
 
-// MaxBodyBytes ограничивает максимальный размер входящего HTTP-тела для защиты
-// от исчерпания памяти большими JSON-RPC запросами.
-func MaxBodyBytes(limit int64, next http.Handler) http.Handler {
+// PostReadDeadline ограничивает время чтения тела коротких HTTP-запросов (POST/DELETE),
+// не затрагивая долгоживущие GET SSE-соединения MCP.
+func PostReadDeadline(timeout time.Duration, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		if r.Method != http.MethodGet {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
 		}
 		next.ServeHTTP(w, r)
 	})

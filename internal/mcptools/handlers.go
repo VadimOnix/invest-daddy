@@ -47,3 +47,11 @@ func (h *Handlers) lockTrade(ctx context.Context) (func(), error) {
 		return nil, ctx.Err()
 	}
 }
+
+// WaitIdle ждёт завершения текущей активной торговой операции (если она есть)
+// до истечения ctx — вызывается при graceful shutdown до закрытия gRPC и аудита.
+func (h *Handlers) WaitIdle(ctx context.Context) {
+	if unlock, err := h.lockTrade(ctx); err == nil {
+		unlock()
+	}
+}

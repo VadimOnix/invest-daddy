@@ -62,7 +62,7 @@ func (h *Handlers) ListAccounts(ctx context.Context, _ *mcp.CallToolRequest, _ s
 	if err != nil {
 		return nil, ListAccountsOut{}, err
 	}
-	out := ListAccountsOut{}
+	out := ListAccountsOut{Accounts: []AccountOut{}}
 	for _, a := range resp.GetAccounts() {
 		out.Accounts = append(out.Accounts, AccountOut{
 			ID: a.GetId(), Name: a.GetName(),
@@ -130,7 +130,11 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 		qty := tinvest.QuotationToFloat(p.GetQuantity())
 		cur := tinvest.MoneyToFloat(p.GetCurrentPrice())
 		curCurrency := p.GetCurrentPrice().GetCurrency()
-		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd()) // nil-safe: 0 для не-облигаций
+		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd())
+		nkdCurrency := p.GetCurrentNkd().GetCurrency()
+		if nkd != 0 && curCurrency != "" && nkdCurrency != "" && !strings.EqualFold(curCurrency, nkdCurrency) {
+			nkd = 0 // не смешиваем несовпадающие валюты цены и НКД
+		}
 		val := qty*cur + qty*nkd
 		pos := PositionOut{
 			UID: p.GetInstrumentUid(), Type: p.GetInstrumentType(),
@@ -237,14 +241,15 @@ type GetLastPricesIn struct {
 }
 
 type LastPriceOut struct {
-	UID               string  `json:"uid"`
-	Ticker            string  `json:"ticker,omitempty"`
-	Price             float64 `json:"price"`
-	PriceRUB          float64 `json:"price_rub,omitempty" jsonschema:"цена за 1 бумагу в рублях (для рублёвых облигаций уже пересчитана из % номинала)"`
-	Currency          string  `json:"currency,omitempty"`
-	Lot               int32   `json:"lot,omitempty"`
-	MinPriceIncrement float64 `json:"min_price_increment,omitempty"`
-	Type              string  `json:"type,omitempty" jsonschema:"тип инструмента; для bond поле price — в % номинала, а price_rub — в рублях"`
+	UID                  string  `json:"uid"`
+	Ticker               string  `json:"ticker,omitempty"`
+	Price                float64 `json:"price"`
+	PriceRUB             float64 `json:"price_rub,omitempty" jsonschema:"цена за 1 бумагу в рублях (для рублёвых облигаций уже пересчитана из % номинала)"`
+	Currency             string  `json:"currency,omitempty"`
+	Lot                  int32   `json:"lot,omitempty"`
+	MinPriceIncrement    float64 `json:"min_price_increment,omitempty"`
+	MinPriceIncrementRUB float64 `json:"min_price_increment_rub,omitempty"`
+	Type                 string  `json:"type,omitempty" jsonschema:"тип инструмента; для bond поле price — в % номинала, а price_rub — в рублях"`
 }
 
 type GetLastPricesOut struct {
@@ -274,6 +279,7 @@ func (h *Handlers) GetLastPrices(ctx context.Context, _ *mcp.CallToolRequest, in
 			lp.Currency = inst.Currency
 			lp.Lot = inst.Lot
 			lp.MinPriceIncrement = inst.MinPriceIncrement
+			lp.MinPriceIncrementRUB = minStepRUB(inst, true)
 			lp.PriceRUB = toRubPrice(lp.Price, inst, true)
 		}
 		out.Prices = append(out.Prices, lp)
@@ -290,21 +296,23 @@ type GetOperationsIn struct {
 }
 
 type OperationOut struct {
-	ID            string  `json:"id,omitempty"`
-	Cursor        string  `json:"cursor"`
-	Date          string  `json:"date"`
-	Type          string  `json:"type"`
-	State         string  `json:"state,omitempty"`
-	InstrumentUID string  `json:"instrument_uid,omitempty"`
-	Ticker        string  `json:"ticker,omitempty"`
-	Name          string  `json:"name,omitempty"`
-	Description   string  `json:"description,omitempty"`
-	Quantity      int64   `json:"quantity,omitempty"`
-	Price         float64 `json:"price,omitempty"`
-	Commission    float64 `json:"commission,omitempty"`
-	Payment       float64 `json:"payment"`
-	Currency      string  `json:"currency,omitempty"`
-	PaymentRUB    float64 `json:"payment_rub,omitempty"`
+	ID                 string  `json:"id,omitempty"`
+	Cursor             string  `json:"cursor"`
+	Date               string  `json:"date"`
+	Type               string  `json:"type"`
+	State              string  `json:"state,omitempty"`
+	InstrumentUID      string  `json:"instrument_uid,omitempty"`
+	Ticker             string  `json:"ticker,omitempty"`
+	Name               string  `json:"name,omitempty"`
+	Description        string  `json:"description,omitempty"`
+	Quantity           int64   `json:"quantity,omitempty"`
+	Price              float64 `json:"price,omitempty"`
+	PriceCurrency      string  `json:"price_currency,omitempty"`
+	Commission         float64 `json:"commission,omitempty"`
+	CommissionCurrency string  `json:"commission_currency,omitempty"`
+	Payment            float64 `json:"payment"`
+	Currency           string  `json:"currency,omitempty"`
+	PaymentRUB         float64 `json:"payment_rub,omitempty"`
 }
 
 type GetOperationsOut struct {
@@ -347,6 +355,9 @@ func (h *Handlers) GetOperations(ctx context.Context, _ *mcp.CallToolRequest, in
 		// охватывать весь день, а не обрываться в его начале (00:00:00).
 		to = to.Add(24 * time.Hour)
 	}
+	if from.After(to) {
+		return nil, GetOperationsOut{}, fmt.Errorf("from (%s) must not be after to (%s)", in.From, in.To)
+	}
 	limit := in.Limit
 	switch {
 	case limit <= 0:
@@ -381,10 +392,12 @@ func (h *Handlers) GetOperations(ctx context.Context, _ *mcp.CallToolRequest, in
 			InstrumentUID: op.GetInstrumentUid(),
 			Name:          op.GetName(),
 			Description:   op.GetDescription(),
-			Quantity:      op.GetQuantity(),
-			Price:         tinvest.MoneyToFloat(op.GetPrice()),
-			Commission:    tinvest.MoneyToFloat(op.GetCommission()),
-			Payment:       pay,
+			Quantity:           op.GetQuantity(),
+			Price:              tinvest.MoneyToFloat(op.GetPrice()),
+			PriceCurrency:      op.GetPrice().GetCurrency(),
+			Commission:         tinvest.MoneyToFloat(op.GetCommission()),
+			CommissionCurrency: op.GetCommission().GetCurrency(),
+			Payment:            pay,
 			Currency:      cur,
 		}
 		if op.GetDate() != nil {
@@ -489,29 +502,34 @@ func (h *Handlers) GetBondDetails(ctx context.Context, _ *mcp.CallToolRequest, i
 	// остаться в списке, поэтому From — начало текущих суток UTC, а не
 	// текущий момент (time.Now()) внутри дня.
 	today := time.Now().UTC().Truncate(24 * time.Hour)
-	coupons, err := h.CL.Instruments.GetBondCoupons(rctx, &investapi.GetBondCouponsRequest{
-		InstrumentId: uid,
-		From:         timestamppb.New(today),
-		To:           b.GetMaturityDate(),
-	})
-	if err != nil {
-		return nil, GetBondDetailsOut{}, fmt.Errorf("get bond coupons: %w", err)
-	}
-	for _, c := range coupons.GetEvents() {
-		pay := tinvest.MoneyToFloat(c.GetPayOneBond())
-		cur := c.GetPayOneBond().GetCurrency()
-		cpn := CouponOut{
-			Number:     c.GetCouponNumber(),
-			PayOneBond: pay,
-			Currency:   cur,
+	// У вечных (MaturityDate == nil) и уже погашенных (MaturityDate < today)
+	// облигаций будущих купонов нет — запрос GetBondCoupons с пустой или
+	// инвертированной правой границей упал бы на стороне API.
+	if b.GetMaturityDate() != nil && !b.GetMaturityDate().AsTime().Before(today) {
+		coupons, err := h.CL.Instruments.GetBondCoupons(rctx, &investapi.GetBondCouponsRequest{
+			InstrumentId: uid,
+			From:         timestamppb.New(today),
+			To:           b.GetMaturityDate(),
+		})
+		if err != nil {
+			return nil, GetBondDetailsOut{}, fmt.Errorf("get bond coupons: %w", err)
 		}
-		if c.GetCouponDate() != nil {
-			cpn.Date = c.GetCouponDate().AsTime().Format("2006-01-02")
+		for _, c := range coupons.GetEvents() {
+			pay := tinvest.MoneyToFloat(c.GetPayOneBond())
+			cur := c.GetPayOneBond().GetCurrency()
+			cpn := CouponOut{
+				Number:     c.GetCouponNumber(),
+				PayOneBond: pay,
+				Currency:   cur,
+			}
+			if c.GetCouponDate() != nil {
+				cpn.Date = c.GetCouponDate().AsTime().Format("2006-01-02")
+			}
+			if isRUBOrEmpty(cur) {
+				cpn.PayOneBondRUB = pay
+			}
+			out.Coupons = append(out.Coupons, cpn)
 		}
-		if isRUBOrEmpty(cur) {
-			cpn.PayOneBondRUB = pay
-		}
-		out.Coupons = append(out.Coupons, cpn)
 	}
 	return nil, out, nil
 }
@@ -524,19 +542,20 @@ type SearchInstrumentsIn struct {
 }
 
 type InstrumentInfoOut struct {
-	UID               string  `json:"uid"`
-	FIGI              string  `json:"figi,omitempty"`
-	Ticker            string  `json:"ticker"`
-	ClassCode         string  `json:"class_code,omitempty"`
-	Name              string  `json:"name"`
-	Type              string  `json:"type"`
-	Currency          string  `json:"currency"`
-	Lot               int32   `json:"lot"`
-	MinPriceIncrement float64 `json:"min_price_increment"`
-	Nominal           float64 `json:"nominal,omitempty"`
-	NominalCurrency   string  `json:"nominal_currency,omitempty"`
-	AciValue          float64 `json:"aci_value,omitempty"`
-	Whitelisted       bool    `json:"whitelisted"`
+	UID                  string  `json:"uid"`
+	FIGI                 string  `json:"figi,omitempty"`
+	Ticker               string  `json:"ticker"`
+	ClassCode            string  `json:"class_code,omitempty"`
+	Name                 string  `json:"name"`
+	Type                 string  `json:"type"`
+	Currency             string  `json:"currency"`
+	Lot                  int32   `json:"lot"`
+	MinPriceIncrement    float64 `json:"min_price_increment"`
+	MinPriceIncrementRUB float64 `json:"min_price_increment_rub,omitempty"`
+	Nominal              float64 `json:"nominal,omitempty"`
+	NominalCurrency      string  `json:"nominal_currency,omitempty"`
+	AciValue             float64 `json:"aci_value,omitempty"`
+	Whitelisted          bool    `json:"whitelisted"`
 }
 
 type SearchInstrumentsOut struct {
@@ -564,9 +583,10 @@ func (h *Handlers) SearchInstruments(ctx context.Context, _ *mcp.CallToolRequest
 			Name:              inst.Name,
 			Type:              inst.Type,
 			Currency:          inst.Currency,
-			Lot:               inst.Lot,
-			MinPriceIncrement: inst.MinPriceIncrement,
-			Nominal:           inst.Nominal,
+			Lot:                  inst.Lot,
+			MinPriceIncrement:    inst.MinPriceIncrement,
+			MinPriceIncrementRUB: minStepRUB(inst, true),
+			Nominal:              inst.Nominal,
 			NominalCurrency:   inst.NominalCurrency,
 			AciValue:          inst.AciValue,
 			Whitelisted:       h.Cfg.InWhitelist(inst.UID) || h.Cfg.InWhitelist(inst.Ticker),
@@ -587,19 +607,22 @@ type OrderBookLevelOut struct {
 }
 
 type GetOrderBookOut struct {
-	UID               string              `json:"uid"`
-	Ticker            string              `json:"ticker,omitempty"`
-	Type              string              `json:"type,omitempty"`
-	Currency          string              `json:"currency,omitempty"`
-	Lot               int32               `json:"lot,omitempty"`
-	MinPriceIncrement float64             `json:"min_price_increment,omitempty"`
-	Depth             int32               `json:"depth"`
-	LastPrice         float64             `json:"last_price,omitempty"`
-	LastPriceRUB      float64             `json:"last_price_rub,omitempty"`
-	LimitUp           float64             `json:"limit_up,omitempty"`
-	LimitDown         float64             `json:"limit_down,omitempty"`
-	Bids              []OrderBookLevelOut `json:"bids"`
-	Asks              []OrderBookLevelOut `json:"asks"`
+	UID                  string              `json:"uid"`
+	Ticker               string              `json:"ticker,omitempty"`
+	Type                 string              `json:"type,omitempty"`
+	Currency             string              `json:"currency,omitempty"`
+	Lot                  int32               `json:"lot,omitempty"`
+	MinPriceIncrement    float64             `json:"min_price_increment,omitempty"`
+	MinPriceIncrementRUB float64             `json:"min_price_increment_rub,omitempty"`
+	Depth                int32               `json:"depth"`
+	LastPrice            float64             `json:"last_price,omitempty"`
+	LastPriceRUB         float64             `json:"last_price_rub,omitempty"`
+	LimitUp              float64             `json:"limit_up,omitempty"`
+	LimitUpRUB           float64             `json:"limit_up_rub,omitempty"`
+	LimitDown            float64             `json:"limit_down,omitempty"`
+	LimitDownRUB         float64             `json:"limit_down_rub,omitempty"`
+	Bids                 []OrderBookLevelOut `json:"bids"`
+	Asks                 []OrderBookLevelOut `json:"asks"`
 }
 
 func snapOrderBookDepth(d int32) int32 {
@@ -637,6 +660,22 @@ func toRubPrice(rawPrice float64, inst instruments.Instrument, resolved bool) fl
 	return 0
 }
 
+func minStepRUB(inst instruments.Instrument, resolved bool) float64 {
+	if !resolved || inst.MinPriceIncrement <= 0 {
+		return 0
+	}
+	if inst.Type == "bond" {
+		if inst.Nominal > 0 && isRUBOrEmpty(inst.NominalCurrency) && isRUBOrEmpty(inst.Currency) {
+			return math.Round((inst.MinPriceIncrement/100.0)*inst.Nominal*1e9) / 1e9
+		}
+		return 0
+	}
+	if isRUBOrEmpty(inst.Currency) {
+		return inst.MinPriceIncrement
+	}
+	return 0
+}
+
 func (h *Handlers) GetOrderBook(ctx context.Context, _ *mcp.CallToolRequest, in GetOrderBookIn) (*mcp.CallToolResult, GetOrderBookOut, error) {
 	_ = h.Cache.Ensure(ctx)
 	uid := in.InstrumentID
@@ -660,13 +699,17 @@ func (h *Handlers) GetOrderBook(ctx context.Context, _ *mcp.CallToolRequest, in 
 		outUID = uid
 	}
 	lastPrice := tinvest.QuotationToFloat(resp.GetLastPrice())
+	limUp := tinvest.QuotationToFloat(resp.GetLimitUp())
+	limDown := tinvest.QuotationToFloat(resp.GetLimitDown())
 	out := GetOrderBookOut{
 		UID:          outUID,
 		Depth:        resp.GetDepth(),
 		LastPrice:    lastPrice,
 		LastPriceRUB: toRubPrice(lastPrice, inst, resolved),
-		LimitUp:      tinvest.QuotationToFloat(resp.GetLimitUp()),
-		LimitDown:    tinvest.QuotationToFloat(resp.GetLimitDown()),
+		LimitUp:      limUp,
+		LimitUpRUB:   toRubPrice(limUp, inst, resolved),
+		LimitDown:    limDown,
+		LimitDownRUB: toRubPrice(limDown, inst, resolved),
 		Bids:         make([]OrderBookLevelOut, 0, len(resp.GetBids())),
 		Asks:         make([]OrderBookLevelOut, 0, len(resp.GetAsks())),
 	}
@@ -676,6 +719,7 @@ func (h *Handlers) GetOrderBook(ctx context.Context, _ *mcp.CallToolRequest, in 
 		out.Currency = inst.Currency
 		out.Lot = inst.Lot
 		out.MinPriceIncrement = inst.MinPriceIncrement
+		out.MinPriceIncrementRUB = minStepRUB(inst, true)
 	}
 	for _, b := range resp.GetBids() {
 		p := tinvest.QuotationToFloat(b.GetPrice())

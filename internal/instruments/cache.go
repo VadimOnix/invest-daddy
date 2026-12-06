@@ -49,7 +49,8 @@ const (
 )
 
 type Cache struct {
-	mu sync.Mutex
+	mu     sync.RWMutex
+	saveMu sync.Mutex
 
 	path            string
 	ttl             time.Duration
@@ -90,9 +91,20 @@ func New(path string, ttl time.Duration, fetch FetchFunc) *Cache {
 //   - тёплые конкурентные вызывающие при уже летящем обновлении сразу получают
 //     устаревшие данные без ожидания.
 func (c *Cache) Ensure(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	c.mu.RLock()
+	if c.loaded && time.Since(c.fetchedAt) < c.ttl {
+		c.mu.RUnlock()
+		return nil
 	}
+	warmAtEntry := c.loaded
+	c.mu.RUnlock()
+
+	if !warmAtEntry {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
 	c.mu.Lock()
 	for {
 		if c.loaded && time.Since(c.fetchedAt) < c.ttl {
@@ -127,6 +139,12 @@ func (c *Cache) Ensure(ctx context.Context) error {
 				c.mu.Lock()
 				continue
 			case <-ctx.Done():
+				c.mu.RLock()
+				loaded := c.loaded
+				c.mu.RUnlock()
+				if loaded {
+					return nil
+				}
 				return ctx.Err()
 			}
 		}
@@ -139,14 +157,20 @@ func (c *Cache) Ensure(ctx context.Context) error {
 
 		select {
 		case <-done:
-			c.mu.Lock()
+			c.mu.RLock()
 			loaded, lastErr := c.loaded, c.lastErr
-			c.mu.Unlock()
+			c.mu.RUnlock()
 			if loaded {
 				return nil
 			}
 			return lastErr
 		case <-ctx.Done():
+			c.mu.RLock()
+			loaded := c.loaded
+			c.mu.RUnlock()
+			if loaded {
+				return nil
+			}
 			return ctx.Err()
 		}
 	}
@@ -157,6 +181,9 @@ func (c *Cache) runFetch(done chan struct{}) {
 	defer cancel()
 
 	list, err := safeFetch(fetchCtx, c.fetch)
+	if err == nil && len(list) == 0 {
+		err = fmt.Errorf("empty instruments list returned by API")
+	}
 
 	c.mu.Lock()
 	c.fetchDone = nil
@@ -168,12 +195,19 @@ func (c *Cache) runFetch(done chan struct{}) {
 		return
 	}
 
-	c.index(list, time.Now())
+	now := time.Now()
+	c.index(list, now)
 	c.lastErr = nil
 	c.lastFailedAt = time.Time{}
-	if len(list) > 0 {
-		_ = c.saveFileLocked(list)
-	}
+	c.mu.Unlock()
+
+	// Запись многомегабайтного справочника на диск выполняется ВНЕ c.mu (читатели
+	// Resolve/Search и новые Ensure уже видят свежий индекс в памяти без блокировок),
+	// но ДО закрытия done, чтобы по возврате инициатора Ensure файл уже лежал на диске.
+	_ = c.saveFile(list, now)
+
+	c.mu.Lock()
+	c.fetchDone = nil
 	close(done)
 	c.mu.Unlock()
 }
@@ -203,16 +237,18 @@ func (c *Cache) loadFileLocked() {
 	c.index(f.Instruments, f.FetchedAt)
 }
 
-func (c *Cache) saveFileLocked(list []Instrument) error {
+func (c *Cache) saveFile(list []Instrument, fetchedAt time.Time) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(c.path), 0o755); err != nil {
 		return err
 	}
-	data, err := json.Marshal(fileFormat{FetchedAt: c.fetchedAt, Instruments: list})
+	data, err := json.Marshal(fileFormat{FetchedAt: fetchedAt, Instruments: list})
 	if err != nil {
 		return err
 	}
 	tmp := c.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, c.path)
@@ -241,8 +277,8 @@ func (c *Cache) index(list []Instrument, at time.Time) {
 
 // Resolve — по uid, затем по уникальному тикеру (без учёта регистра).
 func (c *Cache) Resolve(idOrTicker string) (Instrument, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if in, ok := c.byUID[idOrTicker]; ok {
 		return in, true
 	}
@@ -255,8 +291,8 @@ func (c *Cache) Resolve(idOrTicker string) (Instrument, bool) {
 // IsAmbiguousTicker возвращает true, если одному тикеру соответствует более
 // одного инструмента в справочнике (требуется явный UID).
 func (c *Cache) IsAmbiguousTicker(ticker string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if _, ok := c.byUID[ticker]; ok {
 		return false
 	}
@@ -280,9 +316,12 @@ func (c *Cache) Search(query, typ string, filter func(Instrument) bool, limit in
 		inst Instrument
 	}
 
-	c.mu.Lock()
+	c.mu.RLock()
+	snapshot := c.byUID // c.byUID подменяется целиком в index() и никогда не мутируется на месте
+	c.mu.RUnlock()
+
 	matches := make([]scored, 0)
-	for _, in := range c.byUID {
+	for _, in := range snapshot {
 		if typ != "" && !strings.EqualFold(in.Type, typ) {
 			continue
 		}
@@ -306,7 +345,6 @@ func (c *Cache) Search(query, typ string, filter func(Instrument) bool, limit in
 			matches = append(matches, scored{rank: 2, inst: in})
 		}
 	}
-	c.mu.Unlock()
 
 	sort.Slice(matches, func(i, j int) bool {
 		if matches[i].rank != matches[j].rank {

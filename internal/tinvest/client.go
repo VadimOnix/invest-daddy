@@ -16,6 +16,7 @@ import (
 const (
 	maxRetries         = 3
 	defaultCallTimeout = 20 * time.Second
+	maxRecvMsgBytes    = 16 << 20 // 16 MiB (справочник облигаций и крупные выборки операций)
 )
 
 type Clients struct {
@@ -49,6 +50,7 @@ func WithToken(ctx context.Context, token string) context.Context {
 // DialOptions — интерцепторы боевого соединения (без адреса и кредов).
 func DialOptions(appName string) []grpc.DialOption {
 	return []grpc.DialOption{
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxRecvMsgBytes)),
 		grpc.WithChainUnaryInterceptor(
 			appNameInterceptor(appName),
 			defaultTimeoutInterceptor(defaultCallTimeout),
@@ -101,10 +103,12 @@ func retryInterceptor() grpc.UnaryClientInterceptor {
 				attempt >= maxRetries-1 || method == investapi.OrdersService_PostOrder_FullMethodName {
 				return err
 			}
+			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return ctx.Err()
-			case <-time.After(backoff):
+			case <-timer.C:
 			}
 			backoff *= 2
 		}
