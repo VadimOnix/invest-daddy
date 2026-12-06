@@ -271,3 +271,43 @@ func TestEnsureColdWaitHonorsContextWithoutPoisoningSharedFetch(t *testing.T) {
 		t.Error("expected cache populated after shared fetch completed")
 	}
 }
+
+func TestEnsureEmptySliceFromFetchFailsClosedAndTriggersCooldown(t *testing.T) {
+	calls := 0
+	c := New(filepath.Join(t.TempDir(), "instruments.json"), 24*time.Hour,
+		func(context.Context) ([]Instrument, error) {
+			calls++
+			return []Instrument{}, nil
+		})
+	if err := c.Ensure(context.Background()); err == nil {
+		t.Fatal("cold Ensure with empty fetch result must return error, got nil")
+	}
+	if err := c.Ensure(context.Background()); err == nil {
+		t.Fatal("second Ensure within cooldown must still fail")
+	}
+	if calls != 1 {
+		t.Errorf("empty fetch must trigger failureCooldown (want 1 call, got %d)", calls)
+	}
+}
+
+func TestEnsureWarmCacheShortCtxServesStale(t *testing.T) {
+	calls := int32(0)
+	c := New(filepath.Join(t.TempDir(), "instruments.json"), time.Nanosecond,
+		func(ctx context.Context) ([]Instrument, error) {
+			if atomic.AddInt32(&calls, 1) == 1 {
+				return fixed(), nil
+			}
+			time.Sleep(80 * time.Millisecond)
+			return fixed(), nil
+		})
+	if err := c.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Millisecond) // истечь TTL
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := c.Ensure(shortCtx); err != nil {
+		t.Fatalf("warm cache with expired TTL must serve stale on short ctx instead of failing: %v", err)
+	}
+}

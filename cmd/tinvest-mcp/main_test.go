@@ -34,3 +34,22 @@ func TestProbeHealthzAndWildcardNormalization(t *testing.T) {
 		t.Fatal("expected error for 503 response")
 	}
 }
+
+func TestProbeHealthzIPv6WildcardAndBypassesHTTPProxy(t *testing.T) {
+	if got := normalizeProbeHost("::"); got != "::1" {
+		t.Errorf("normalizeProbeHost(\"::\") = %q, want \"::1\"", got)
+	}
+	// Даже если на хосте задан HTTP_PROXY (например, для маршрутизации к брокеру),
+	// локальный пробник не должен уходить во внешний прокси.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+
+	if err := probeHealthz(okSrv.Listener.Addr().String(), 2*time.Second); err != nil {
+		t.Fatalf("probeHealthz must bypass HTTP_PROXY, got: %v", err)
+	}
+}

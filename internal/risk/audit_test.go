@@ -2,11 +2,14 @@ package risk
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
 )
 
 func TestAuditWritesJSONLine(t *testing.T) {
@@ -116,5 +119,49 @@ func TestAuditReopenWritesToNewFileAfterRename(t *testing.T) {
 	}
 	if !strings.Contains(string(newBytes), "after_rotate") {
 		t.Errorf("expected new file to receive post-reopen events, got: %s", newBytes)
+	}
+}
+
+func TestAuditClosedRejectsReopenAndNilLogIsSafe(t *testing.T) {
+	var nilAudit *Audit
+	if err := nilAudit.Log("evt", map[string]any{"a": 1}); !errors.Is(err, ErrAuditUnavailable) {
+		t.Fatalf("nil Audit.Log must return ErrAuditUnavailable, got %v", err)
+	}
+
+	dir := t.TempDir()
+	a, err := OpenAudit(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reopen(); !errors.Is(err, ErrAuditUnavailable) {
+		t.Fatalf("Reopen after Close must fail with ErrAuditUnavailable, got %v", err)
+	}
+	if err := a.Log("after_reopen_attempt", map[string]any{"a": 1}); !errors.Is(err, ErrAuditUnavailable) {
+		t.Fatalf("Log after failed Reopen on closed Audit must still fail, got %v", err)
+	}
+}
+
+func TestAuditProtoMessageUsesSymbolicEnumNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	a, err := OpenAudit(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	req := &investapi.PostOrderRequest{
+		AccountId: "acc-1",
+		Direction: investapi.OrderDirection_ORDER_DIRECTION_BUY,
+		PriceType: investapi.PriceType_PRICE_TYPE_CURRENCY,
+	}
+	if err := a.Log("order_post", req); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), "ORDER_DIRECTION_BUY") || !strings.Contains(string(raw), "PRICE_TYPE_CURRENCY") {
+		t.Errorf("expected symbolic protobuf enum names in audit JSONL, got: %s", raw)
 	}
 }

@@ -475,3 +475,58 @@ func TestSearchInstrumentsAndOrderBookAndTradingStatus(t *testing.T) {
 		t.Errorf("unexpected trading status: %+v", stOut)
 	}
 }
+
+func TestReadToolsEdgeCasesEmptyAccountsPerpetualBondAndOrderRange(t *testing.T) {
+	f := &tinvesttest.Fake{
+		GetAccountsFunc: func(context.Context, *investapi.GetAccountsRequest) (*investapi.GetAccountsResponse, error) {
+			return &investapi.GetAccountsResponse{}, nil
+		},
+		BondByFunc: func(context.Context, *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
+			return &investapi.BondResponse{Instrument: &investapi.Bond{
+				Uid: "uid-perp", Ticker: "PERP", Name: "Вечная облигация",
+				Currency: "rub", Nominal: money("rub", 1000), AciValue: money("rub", 0),
+				PerpetualFlag: true, // MaturityDate == nil
+			}}, nil
+		},
+		GetOrderBookFunc: func(context.Context, *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error) {
+			return &investapi.GetOrderBookResponse{
+				InstrumentUid: "uid-ofz",
+				Depth:         1,
+				LimitUp:       tinvest.FloatToQuotation(105.0),
+				LimitDown:     tinvest.FloatToQuotation(95.0),
+			}, nil
+		},
+	}
+	h := testDeps(t, f)
+
+	// 1. Пустой список счетов должен быть [] (не nil).
+	_, accs, err := h.ListAccounts(context.Background(), nil, struct{}{})
+	if err != nil || accs.Accounts == nil {
+		t.Fatalf("ListAccounts must return non-nil empty slice: out=%+v err=%v", accs, err)
+	}
+
+	// 2. Вечная облигация без MaturityDate не должна ходить в GetBondCoupons и падать.
+	_, perp, err := h.GetBondDetails(context.Background(), nil, GetBondDetailsIn{InstrumentID: "uid-perp"})
+	if err != nil {
+		t.Fatalf("perpetual bond GetBondDetails failed: %v", err)
+	}
+	if len(perp.Coupons) != 0 || f.CallCount("GetBondCoupons") != 0 {
+		t.Errorf("perpetual bond must skip GetBondCoupons: coupons=%+v calls=%d", perp.Coupons, f.CallCount("GetBondCoupons"))
+	}
+
+	// 3. GetOperations отклоняет from > to до сетевого вызова.
+	if _, _, err := h.GetOperations(context.Background(), nil, GetOperationsIn{
+		AccountID: "acc-1", From: "2026-08-10", To: "2026-08-01",
+	}); err == nil {
+		t.Fatal("expected error when from > to in GetOperations")
+	}
+
+	// 4. GetOrderBook для рублёвой облигации отдаёт limit_up_rub, limit_down_rub и min_price_increment_rub.
+	_, ob, err := h.GetOrderBook(context.Background(), nil, GetOrderBookIn{InstrumentID: "SU26238", Depth: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ob.LimitUpRUB != 1050 || ob.LimitDownRUB != 950 || ob.MinPriceIncrementRUB != 0.1 {
+		t.Errorf("expected LimitUpRUB=1050 LimitDownRUB=950 MinPriceIncrementRUB=0.1, got %+v", ob)
+	}
+}
