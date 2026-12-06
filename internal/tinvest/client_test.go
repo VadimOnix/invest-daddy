@@ -2,7 +2,10 @@ package tinvest_test
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
@@ -140,5 +143,34 @@ func TestDefaultCallDeadlineInjectedWhenMissing(t *testing.T) {
 	}
 	if !sawDeadline {
 		t.Error("expected DialOptions to inject a default per-RPC deadline when caller ctx has none")
+	}
+}
+
+func TestTLSConfigTrustsRussianTrustedRootCA(t *testing.T) {
+	tlsCfg, err := tinvest.TLSConfig()
+	if err != nil {
+		t.Fatalf("TLSConfig: %v", err)
+	}
+	if tlsCfg.InsecureSkipVerify {
+		t.Fatal("InsecureSkipVerify must never be enabled")
+	}
+	if tlsCfg.RootCAs == nil {
+		t.Fatal("expected non-nil RootCAs pool")
+	}
+
+	pemBytes, err := os.ReadFile("russian_trusted_root_ca.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		t.Fatal("failed to decode russian_trusted_root_ca.pem")
+	}
+	rootCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rootCert.Verify(x509.VerifyOptions{Roots: tlsCfg.RootCAs}); err != nil {
+		t.Fatalf("TLSConfig.RootCAs must verify Russian Trusted Root CA: %v", err)
 	}
 }
