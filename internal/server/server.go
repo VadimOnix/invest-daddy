@@ -14,11 +14,16 @@ import (
 
 const Version = "0.1.0"
 
-// Handler собирает полный HTTP-хендлер: /mcp за auth-middleware.
+// Handler собирает полный HTTP-хендлер: /mcp и /bybit/signals/check за auth-middleware.
 func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "tinvest-mcp", Version: Version}, nil)
-	mcptools.RegisterRead(srv, h)
-	mcptools.RegisterTrade(srv, h)
+	if h != nil && h.CL != nil {
+		mcptools.RegisterRead(srv, h)
+		mcptools.RegisterTrade(srv, h)
+	}
+	if h != nil && h.Bybit != nil {
+		mcptools.RegisterBybit(srv, h.Bybit)
+	}
 
 	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
 		// Защита отключена осознанно: слушаем только 127.0.0.1, внешний периметр —
@@ -34,6 +39,7 @@ func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", Auth(cfg.MCPSecret, streamable))
 	mux.Handle("/mcp/", Auth(cfg.MCPSecret, streamable))
+	mux.Handle("/bybit/signals/check", Auth(cfg.MCPSecret, bybitSignalsCheckHandler(cfg, h)))
 	// /healthz — намеренно БЕЗ Auth: контейнерные healthcheck'и (Docker/Coolify)
 	// не имеют доступа к MCP_SECRET. Тело ответа не должно нести ничего из cfg.
 	mux.HandleFunc("/healthz", healthz)

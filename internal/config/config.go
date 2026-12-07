@@ -35,6 +35,9 @@ type Config struct {
 	CacheDir     string
 	AuditLogFile string
 	AppName      string
+
+	TInvestEnabled bool
+	Bybit          BybitConfig
 }
 
 // Load читает конфигурацию через getenv (инъекция для тестов: обычно os.Getenv).
@@ -106,19 +109,31 @@ func Load(getenv func(string) string) (*Config, error) {
 	if len(c.MCPSecret) < 32 {
 		return nil, fmt.Errorf("MCP_SECRET must be set and at least 32 chars")
 	}
-	if c.Sandbox {
-		if c.TokenSandbox == "" {
-			return nil, fmt.Errorf("TINVEST_SANDBOX=true requires TINVEST_TOKEN_SANDBOX")
-		}
-	} else if c.TokenRO == "" {
-		return nil, fmt.Errorf("TINVEST_TOKEN_RO is required")
+
+	bc, err := loadBybitConfig(getenv, c.KillSwitchFile, c.CacheDir)
+	if err != nil {
+		return nil, err
 	}
-	if c.TradingEnabled {
-		if c.TradeToken() == "" {
-			return nil, fmt.Errorf("TRADING_ENABLED requires a trade token")
+	c.Bybit = bc
+
+	hasTInvestToken := c.TokenRO != "" || c.TokenSandbox != "" || c.TokenTrade != "" || c.TradingEnabled
+	c.TInvestEnabled = !c.Bybit.Enabled || hasTInvestToken
+
+	if c.TInvestEnabled {
+		if c.Sandbox {
+			if c.TokenSandbox == "" {
+				return nil, fmt.Errorf("TINVEST_SANDBOX=true requires TINVEST_TOKEN_SANDBOX")
+			}
+		} else if c.TokenRO == "" {
+			return nil, fmt.Errorf("TINVEST_TOKEN_RO is required")
 		}
-		if c.AllowedTradeAccountID == "" {
-			return nil, fmt.Errorf("TRADING_ENABLED requires ALLOWED_TRADE_ACCOUNT_ID")
+		if c.TradingEnabled {
+			if c.TradeToken() == "" {
+				return nil, fmt.Errorf("TRADING_ENABLED requires a trade token")
+			}
+			if c.AllowedTradeAccountID == "" {
+				return nil, fmt.Errorf("TRADING_ENABLED requires ALLOWED_TRADE_ACCOUNT_ID")
+			}
 		}
 	}
 	return c, nil

@@ -13,4 +13,5 @@ type Handlers struct {
 	CL    *tinvest.Clients
 	Cache *instruments.Cache
 	Risk  *risk.Engine
+	Bybit *BybitHandlers
 }
