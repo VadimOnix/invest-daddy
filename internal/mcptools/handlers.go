@@ -4,6 +4,7 @@ package mcptools
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/VadimOnix/invest-daddy/internal/config"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
@@ -18,6 +19,7 @@ type paperOrder struct {
 	lots         int64
 	sumRUB       float64
 	cashReserved float64
+	createdAt    time.Time
 }
 
 type Handlers struct {
@@ -25,6 +27,7 @@ type Handlers struct {
 	CL    *tinvest.Clients
 	Cache *instruments.Cache
 	Risk  *risk.Engine
+	Now   func() time.Time // опциональные часы для детерминированных тестов; nil -> time.Now
 
 	tradeOnce sync.Once
 	tradeSem  chan struct{}

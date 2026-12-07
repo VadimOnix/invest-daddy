@@ -817,4 +817,10 @@ func RegisterRead(s *mcp.Server, h *Handlers) {
 		Description: "Поиск инструментов в кэше справочника по тикеру, uid, figi или названию: возвращает uid, лотность, шаг цены, валюту и признак whitelist."}, h.SearchInstruments)
 	mcp.AddTool(s, &mcp.Tool{Name: "get_trading_status", Annotations: roAnn,
 		Description: "Текущий режим торговли (disabled/paper/live), статус kill switch, разрешённый счёт, whitelist, риск-лимиты и остаток дневного бюджета."}, h.GetTradingStatus)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_candles", Annotations: roAnn,
+		Description: "Исторические свечи (1m, 5m, 15m, 1h, 1d; от 20 до 300 свечей) по uid или тикеру инструмента плюс рассчитанные индикаторы (сессионный VWAP с 00:00 МСК, EMA9/21/50, RSI14, ATR14, ATR%, VolumeRatio)."}, h.GetCandles)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_market_status", Annotations: roAnn,
+		Description: "Статус торгов каждого инструмента (NORMAL_TRADING, доступность API и лимитных заявок), фаза сессии Мосбиржи (Europe/Moscow), окна входа/EOD и минуты до закрытия основной и вечерней сессий."}, h.GetMarketStatus)
+	mcp.AddTool(s, &mcp.Tool{Name: "scan_intraday_signals", Annotations: roAnn,
+		Description: "Полный интрадей-скан whitelist и текущих позиций/ордеров на ALLOWED_TRADE_ACCOUNT_ID: сигналы управления риском (STOP_LOSS, TAKE_PROFIT, TIME_STOP_EOD, TIME_STOP, STALE_ORDER), кандидаты BUY_CANDIDATE и детальные метрики 5m/15m + стакана по каждому тикеру."}, h.ScanIntradaySignals)
 }

@@ -15,8 +15,12 @@ import (
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
 	"github.com/VadimOnix/invest-daddy/internal/mcptools"
 	"github.com/VadimOnix/invest-daddy/internal/risk"
+	"github.com/VadimOnix/invest-daddy/internal/signals"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest/tinvesttest"
+	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const secret = "0123456789abcdef0123456789abcdef"
@@ -231,7 +235,7 @@ func TestToolsListExposesNewToolsAndAnnotations(t *testing.T) {
 	raw, _ := io.ReadAll(resp.Body)
 	s := string(raw)
 
-	for _, name := range []string{"search_instruments", "get_order_book", "get_trading_status"} {
+	for _, name := range []string{"search_instruments", "get_order_book", "get_trading_status", "get_candles", "get_market_status", "scan_intraday_signals"} {
 		if !strings.Contains(s, `"`+name+`"`) {
 			t.Errorf("expected tool %q in tools/list, got: %s", name, s)
 		}
@@ -284,5 +288,179 @@ func TestHealthzHeadAllowed(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("HEAD /healthz: got %d, want 200", resp.StatusCode)
+	}
+}
+
+func testSignalsServer(t *testing.T, f *tinvesttest.Fake, now time.Time) http.Handler {
+	t.Helper()
+	dir := t.TempDir()
+	m := map[string]string{
+		"MCP_SECRET":               secret,
+		"TINVEST_TOKEN_RO":         "super-secret-ro-token-value",
+		"TINVEST_TOKEN_TRADE":      "super-secret-trade-token-value",
+		"TRADING_ENABLED":          "true",
+		"ALLOWED_TRADE_ACCOUNT_ID": "2306508045",
+		"INSTRUMENT_WHITELIST":     "SBER",
+	}
+	cfg, err := config.Load(func(k string) string { return m[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := f.Start(t, tinvest.DialOptions("test")...)
+	audit, err := risk.OpenAudit(filepath.Join(dir, "a.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { audit.Close() })
+	counters, err := risk.NewCounterStore(filepath.Join(dir, "c.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := instruments.New(filepath.Join(dir, "i.json"), 24*time.Hour, func(context.Context) ([]instruments.Instrument, error) {
+		return []instruments.Instrument{
+			{UID: "uid-sber", Ticker: "SBER", ClassCode: "TQBR", Name: "Сбербанк", Currency: "rub", Type: "share", Lot: 10, MinPriceIncrement: 0.01},
+		}, nil
+	})
+	h := &mcptools.Handlers{
+		Cfg:   cfg,
+		CL:    tinvest.NewClients(conn),
+		Cache: cache,
+		Risk:  risk.NewEngine(cfg, counters, audit),
+		Now:   func() time.Time { return now },
+	}
+	return Handler(cfg, h)
+}
+
+func TestSignalsCheckAuthFailClosedAndMethodCheck(t *testing.T) {
+	f := &tinvesttest.Fake{}
+	ts := httptest.NewServer(testSignalsServer(t, f, time.Date(2026, 12, 7, 12, 0, 0, 0, signals.MoscowLocation())))
+	defer ts.Close()
+
+	// Без валидного Bearer <MCP_SECRET> — строго 401 до любых обращений к брокеру.
+	for _, auth := range []string{"", "Bearer wrong", "Basic abc", "Bearer " + secret + "x", "bearer " + secret} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/signals/check", nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("GET /signals/check auth=%q: got %d, want 401", auth, resp.StatusCode)
+		}
+		if got := resp.Header.Get("WWW-Authenticate"); got != "Bearer" {
+			t.Errorf("WWW-Authenticate = %q, want Bearer", got)
+		}
+	}
+	if f.CallCount("GetPortfolio") != 0 || f.CallCount("GetTradingStatuses") != 0 {
+		t.Errorf("unauthenticated /signals/check must not trigger broker RPCs")
+	}
+
+	// POST /signals/check за валидным Bearer -> 405 Method Not Allowed.
+	postReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/signals/check", nil)
+	postReq.Header.Set("Authorization", "Bearer "+secret)
+	postResp, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST /signals/check: got %d, want 405", postResp.StatusCode)
+	}
+}
+
+func TestSignalsCheckSuccessAndUpstreamSecretRedaction(t *testing.T) {
+	failUpstream := false
+	f := &tinvesttest.Fake{
+		GetPortfolioFunc: func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+			if failUpstream {
+				return nil, status.Errorf(codes.Unavailable, "upstream failed with token super-secret-ro-token-value and secret %s", secret)
+			}
+			return &investapi.PortfolioResponse{
+				TotalAmountPortfolio: &investapi.MoneyValue{Currency: "rub", Units: 50126},
+			}, nil
+		},
+		GetPositionsFunc: func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+			return &investapi.PositionsResponse{
+				Money: []*investapi.MoneyValue{{Currency: "rub", Units: 50126}},
+			}, nil
+		},
+		GetOrdersFunc: func(context.Context, *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
+			return &investapi.GetOrdersResponse{}, nil
+		},
+		GetOpsByCursorFunc: func(context.Context, *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error) {
+			return &investapi.GetOperationsByCursorResponse{}, nil
+		},
+		GetTradingStatusesFunc: func(_ context.Context, r *investapi.GetTradingStatusesRequest) (*investapi.GetTradingStatusesResponse, error) {
+			return &investapi.GetTradingStatusesResponse{
+				TradingStatuses: []*investapi.GetTradingStatusResponse{{
+					InstrumentUid:           "uid-sber",
+					TradingStatus:           investapi.SecurityTradingStatus_SECURITY_TRADING_STATUS_NORMAL_TRADING,
+					ApiTradeAvailableFlag:   true,
+					LimitOrderAvailableFlag: true,
+				}},
+			}, nil
+		},
+		GetCandlesFunc: func(context.Context, *investapi.GetCandlesRequest) (*investapi.GetCandlesResponse, error) {
+			return &investapi.GetCandlesResponse{}, nil
+		},
+		GetOrderBookFunc: func(context.Context, *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error) {
+			return &investapi.GetOrderBookResponse{InstrumentUid: "uid-sber"}, nil
+		},
+	}
+
+	now := time.Date(2026, 12, 7, 13, 15, 0, 0, signals.MoscowLocation())
+	ts := httptest.NewServer(testSignalsServer(t, f, now))
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/signals/check", nil)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /signals/check status=%d body=%s", resp.StatusCode, raw)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("decode JSON %s: %v", raw, err)
+	}
+	for _, requiredKey := range []string{
+		"ok", "timestamp", "msk_time", "market_open", "session_phase",
+		"entry_window_open", "actionable", "reasons", "open_positions", "open_orders", "signals",
+	} {
+		if _, exists := parsed[requiredKey]; !exists {
+			t.Errorf("missing required field %q in /signals/check JSON: %s", requiredKey, raw)
+		}
+	}
+	if parsed["ok"] != true || parsed["market_open"] != true || parsed["session_phase"] != "main" {
+		t.Errorf("unexpected /signals/check payload: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"signals":[]`) || strings.Contains(string(raw), `"signals":null`) {
+		t.Errorf("/signals/check empty signals must serialize as [], never null: %s", raw)
+	}
+	if strings.Contains(string(raw), `"reasons":null`) {
+		t.Errorf("/signals/check reasons must never serialize as null: %s", raw)
+	}
+
+	// Сбой брокера -> 502 Bad Gateway с {"ok":false,"error":"..."} и обязательной редакцией секретов.
+	failUpstream = true
+	errResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errRaw, _ := io.ReadAll(errResp.Body)
+	errResp.Body.Close()
+	if errResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upstream failure, got %d (%s)", errResp.StatusCode, errRaw)
+	}
+	if strings.Contains(string(errRaw), "super-secret-ro-token-value") || strings.Contains(string(errRaw), secret) {
+		t.Fatalf("error body leaked secret/token: %s", errRaw)
 	}
 }

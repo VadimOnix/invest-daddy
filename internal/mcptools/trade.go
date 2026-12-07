@@ -419,6 +419,7 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 			lots:         in.Lots,
 			sumRUB:       res.Sum,
 			cashReserved: res.Sum * (1 + feeRate),
+			createdAt:    h.now(),
 		}
 		h.paperMu.Unlock()
 		return nil, PostLimitOrderOut{
