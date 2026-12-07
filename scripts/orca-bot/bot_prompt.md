@@ -33,7 +33,7 @@
 
 ```bash
 PY="/opt/homebrew/bin/python3"
-SCRIPT="/Users/vadimkorolev/orca/workspaces/invest-daddy/improovments-from-agy/scripts/orca-bot/mcp_cli.py"
+SCRIPT="/Users/vadimkorolev/Documents/GitHub/invest-daddy/scripts/orca-bot/mcp_cli.py"
 
 # Общий статус обоих контуров и лимитов
 "$PY" "$SCRIPT" trading-status

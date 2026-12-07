@@ -33,7 +33,7 @@
 
 ```bash
 PY="/opt/homebrew/bin/python3"
-SCRIPT="/Users/vadimkorolev/orca/workspaces/invest-daddy/improovments-from-agy/scripts/orca-bot/mcp_cli.py"
+SCRIPT="/Users/vadimkorolev/Documents/GitHub/invest-daddy/scripts/orca-bot/mcp_cli.py"
 
 # 1. Быстрый срез и полный скан доходности ЦФА (встроенный расчёт грязной цены и Net YTM после 0.20% комиссии)
 "$PY" "$SCRIPT" dfa-check
