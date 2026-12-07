@@ -30,10 +30,10 @@ MCP-эндпоинт: `http://127.0.0.1:8080/mcp`, заголовок `Authoriza
 (только лимитные заявки; `lots` — лоты, не штуки; `idempotency_key` возвращается и
 переиспользуется при ретрае), `cancel_order`, `get_orders`, `get_order_state`.
 
-Автономные контуры для Orca Bots (`scripts/orca-bot/`):
-- `intraday_precheck.py` и `bot_prompt.md` — интрадей-контур `moex-intraday-trader` (`GET /signals/check` за 0 LLM-токенов + автопарковка кэша в `TMON@`);
-- `dfa_precheck.py` и `dfa_bot_prompt.md` — контур `dfa-yield-sniper` для смарт-контрактов ЦФА (`GET /dfa/check`, стратегия `Buy-to-Maturity` + снайпер дисконтных оферт Ask);
-- `mcp_cli.py` и `orca_setup_commands.sh` — автономный Streamable HTTP MCP CLI без внешних зависимостей и команды развёртывания обоих ботов.
+Автономные контуры для единого Т-Инвест Orca Bot `moex-intraday-trader` (`scripts/orca-bot/`):
+- `bot_prompt.md` — единый регламент (`SOUL.md`) на два изолированных контура: счёт акций MOEX + `TMON@` (`ALLOWED_TRADE_ACCOUNT_ID`) и «Цифровой счёт» смарт-контрактов ЦФА (`ALLOWED_DFA_ACCOUNT_ID`);
+- `intraday_precheck.py` и `dfa_precheck.py` — zero-token гейты `--precheck` (`GET /signals/check` и `GET /dfa/check`);
+- `mcp_cli.py` и `orca_setup_commands.sh` — автономный Streamable HTTP MCP CLI без внешних зависимостей и команды развёртывания расписаний бота.
 
 ## Риск-лимиты (серверные, обойти нельзя)
 

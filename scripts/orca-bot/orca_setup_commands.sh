@@ -33,7 +33,7 @@ INVEST_DADDY_URL="${INVEST_DADDY_URL:-http://192.168.30.104:18080}"
 CACHE_FILE="${PRECHECK_CACHE_FILE:-${HOME}/.cache/invest-daddy/last_signal.json}"
 
 BOT_NAME="${BOT_NAME:-moex-intraday-trader}"
-DFA_BOT_NAME="${DFA_BOT_NAME:-dfa-yield-sniper}"
+DFA_BOT_NAME="${DFA_BOT_NAME:-moex-intraday-trader}"
 DFA_ACCOUNT_ID="${DFA_ACCOUNT_ID:-2303902779}"
 DFA_CACHE_FILE="${DFA_PRECHECK_CACHE_FILE:-${HOME}/.cache/invest-daddy/last_dfa_signal.json}"
 DFA_CRON="${DFA_CRON:-*/20 9-21 * * 1-5}"
@@ -58,20 +58,20 @@ WAKE_PROMPT="Ты проснулся по торговому триггеру MO
 6. ВСЕГДА передавай instrument_id как точный UID бумаги и указывай уникальный idempotency_key (<=36 символов). СТРОГО ЗАПРЕЩЕНО трогать любые счета кроме 2306508045, торговать в шорт/плечо или выводить секреты из .env.
 7. Ответь коротким структурированным отчётом: состояние счёта (включая Free RUB и Parked TMON@), проверенный сигнал, выполненное действие (order_id / cancel / skip) и причина."
 
-EOD_REPORT_PROMPT="Подведи краткий итог торгового дня по счёту 2306508045 («ИИ Торговля») после завершения аукциона закрытия основной сессии MOEX (18:55-18:59:30 МСК):
-1. Вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py portfolio, positions, orders и operations за сегодняшнюю дату (МСК).
-2. Проверь, что открытых интрадей-позиций ПО АКЦИЯМ (type=share) и зависших заявок нет (если осталась незакрытая акция — немедленно выполни fail-safe выход на вечерке по floor_to_tick(best_bid*0.9985) и выдели предупреждением! ВАЖНО: позицию фонда парковки кэша TMON@ / 498ec3ff-ef27-4729-9703-a5aac48d5789 НЕ продавать — она специально остаётся на ночь для начисления доходности денежного рынка!).
-3. Покажи запаркованный на ночь остаток в TMON@ и свободный RUB, посчитай число сделок по акциям, оборот, комиссии (0.04%/сторона на акции, 0% на TMON@) и чистый дневной PnL в ₽ и %. Выведи краткий отчёт в чат."
+EOD_REPORT_PROMPT="Подведи краткий сводный итог дня по ОБОИМ подконтрольным счетам Т-Инвестиций после закрытия основной сессии MOEX (18:55-18:59:30 МСК):
+1. Контур А — счёт 2306508045 («ИИ Торговля»): вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py --account-id 2306508045 portfolio, positions, orders и operations за сегодняшнюю дату (МСК). Проверь, что открытых интрадей-позиций ПО АКЦИЯМ (type=share) и зависших заявок нет (если осталась незакрытая акция — немедленно выполни fail-safe выход на вечерке по floor_to_tick(best_bid*0.9985) и выдели предупреждением! Позицию TMON@ / 498ec3ff-ef27-4729-9703-a5aac48d5789 НЕ продавать — она остаётся на ночь).
+2. Контур Б — счёт ${DFA_ACCOUNT_ID} («Цифровой счет», ЦФА Атомайз): вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py dfa-check, --account-id ${DFA_ACCOUNT_ID} portfolio, --account-id ${DFA_ACCOUNT_ID} orders и operations за сегодняшнюю дату. Покажи оценку ЦФА-портфеля, удерживаемые смарт-контракты, ближайшие погашения/купоны и активные/исполненные за день лимитки BUY (напомни, что неисполненные BUY по ЦФА автоматически снимутся на вечернем проходе в 20:25 МСК).
+3. Выведи общую сводку в чат: оценка каждого счёта, совокупный капитал под управлением (2306508045 + ${DFA_ACCOUNT_ID}), сделки/комиссии и дневной результат."
 
 DFA_PRECHECK_CMD="${PYTHON_BIN} ${SCRIPTS_DIR}/dfa_precheck.py --env-file ${ENV_FILE} --cache-file ${DFA_CACHE_FILE}"
 
-DFA_WAKE_PROMPT="Ты проснулся по триггеру доходности смарт-контрактов ЦФА (Атомайз) строго для счёта ${DFA_ACCOUNT_ID} («Цифровой счет»).
-1. Прочитай свежий кэш ${DFA_CACHE_FILE} и строго следуй регламенту ${SCRIPTS_DIR}/dfa_bot_prompt.md (и своему SOUL.md).
-2. Вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py scan-dfa и ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py --account-id ${DFA_ACCOUNT_ID} orders (ВСЕГДА передавай --account-id ${DFA_ACCOUNT_ID}!).
+DFA_WAKE_PROMPT="Ты проснулся по триггеру доходности смарт-контрактов ЦФА (Атомайз) для Контура Б — счёта ${DFA_ACCOUNT_ID} («Цифровой счет»).
+1. Прочитай свежий кэш ${DFA_CACHE_FILE} и строго следуй разделу 4 своего SOUL.md (${SCRIPTS_DIR}/bot_prompt.md).
+2. Вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py scan-dfa и ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py --account-id ${DFA_ACCOUNT_ID} orders (ВСЕГДА явно передавай --account-id ${DFA_ACCOUNT_ID}!).
 3. ПРИОРИТЕТ №1 — DFA_DISTRESS_ALERT: если best_bid удерживаемой бумаги < 960 ₽, НЕ продавай позицию, проверь стакан и сразу выведи заметный алерт владельцу.
 4. ПРИОРИТЕТ №2 — DFA_STALE_ORDER: сними все указанные заявки через cancel-order --account-id ${DFA_ACCOUNT_ID} --order-id <ID> (особенно в окне >= 20:20 МСК перед ночной/утренней купонной отсечкой!). В night_cancel_window новые BUY не ставь.
-5. ПРИОРИТЕТ №3 — DFA_SNIPE_BUY и DFA_PASSIVE_BUY (только active_window=true, только direction=buy, строго Buy-to-Maturity — продажи ЗАПРЕЩЕНЫ!): проверь живой order-book <UID> --depth 5, убедись что цена не превышает max_passive_buy_price / max_snipe_buy_price и нет дубля активного ордера по этому UID, соблюдены лимиты <=25% на эмитента и <=20% на корзину BBB+, и выстави post-limit-order --account-id ${DFA_ACCOUNT_ID} --instrument <UID> --direction buy --lots <N> --price <P> --idempotency-key <UUID4>. Если шлюз ОИС Атомайз отклонит API-заявку для ручной ЭЦП — НЕ ретрай в цикле, а выведи готовую карточку параметров для владельца.
-6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО трогать любые счета кроме ${DFA_ACCOUNT_ID} (в том числе 2306508045) или выводить секреты из .env. Ответь кратким отчётом по Цифровому счёту."
+5. ПРИОРИТЕТ №3 — DFA_SNIPE_BUY и DFA_PASSIVE_BUY (только active_window=true, только direction=buy, строго Buy-to-Maturity — продажи ЗАПРЕЩЕНЫ!): проверь живой order-book <UID> --depth 5, убедись что цена не превышает max_passive_buy_price / max_snipe_buy_price и нет дубля активного ордера по этому UID, соблюдены лимиты <=25% на эмитента и <=20% на корзину BBB+, и выстави post-limit-order --account-id ${DFA_ACCOUNT_ID} --instrument <UID> --direction buy --lots <N> --price <P> --idempotency-key <UUID4>.
+6. Счёт акций 2306508045 на этом тике не трогай; любые прочие счета (БС, ИИС) категорически запрещены. Ответь в чат кратким отчётом по Цифровому счёту (${DFA_ACCOUNT_ID})."
 
 DFA_EVENING_PROMPT="Вечерний контроль «Цифрового счёта» (${DFA_ACCOUNT_ID}, ЦФА Атомайз) в 20:25 МСК:
 1. Вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py scan-dfa, --account-id ${DFA_ACCOUNT_ID} orders и --account-id ${DFA_ACCOUNT_ID} operations за сегодняшнюю дату.
