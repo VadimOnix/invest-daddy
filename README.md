@@ -13,7 +13,7 @@ MCP-сервер для T-Invest API: чтение портфелей + лими
 `set -a; . .env; set +a`.
 
 MCP-эндпоинт: `http://127.0.0.1:8080/mcp`, заголовок `Authorization: Bearer $MCP_SECRET`.
-Быстрый zero-token гейт интрадей-сигналов: `GET /signals/check` (под тем же `Bearer $MCP_SECRET`), liveness-пробник без секретов: `GET /healthz`.
+Быстрые zero-token гейты для Orca `--precheck` (под тем же `Bearer $MCP_SECRET`): `GET /signals/check` (MOEX интрадей) и `GET /dfa/check` (смарт-контракты ЦФА); liveness-пробник без секретов: `GET /healthz`.
 
 ## Инструменты
 
@@ -23,16 +23,17 @@ MCP-эндпоинт: `http://127.0.0.1:8080/mcp`, заголовок `Authoriza
 признак whitelist), `get_trading_status` (текущий режим, лимиты, `cash_parking_uid` и остаток на день),
 `get_candles` (`1m`/`5m`/`15m`/`1h`/`1d` + сессионный `VWAP`, `EMA9/21/50`, `RSI14`, `ATR14`, `VolumeRatio`),
 `get_market_status` (фаза сессии MOEX по `Europe/Moscow`, окна входа/EOD и `NORMAL_TRADING`),
-`scan_intraday_signals` (полный скан `STOP_LOSS`, `TIME_STOP_EOD`, `TAKE_PROFIT`, `STALE_ORDER`, `TIME_STOP`, `BUY_CANDIDATE`, `CASH_PARK`).
+`scan_intraday_signals` (полный скан `STOP_LOSS`, `TIME_STOP_EOD`, `TAKE_PROFIT`, `STALE_ORDER`, `TIME_STOP`, `BUY_CANDIDATE`, `CASH_PARK`),
+`scan_dfa_signals` (сканер доходности смарт-контрактов ЦФА «Цифрового счёта»: расчёт встроенного НКД «грязной цены», чистой `Net YTM` после `0.20%` комиссии, `DFA_SNIPE_BUY`, `DFA_PASSIVE_BUY`, `DFA_STALE_ORDER` перед ночными купонными отсечками и `DFA_DISTRESS_ALERT`).
 
-Торговля (`ALLOWED_TRADE_ACCOUNT_ID`): `post_limit_order`
+Торговля (`ALLOWED_TRADE_ACCOUNT_ID` и опциональный изолированный `ALLOWED_DFA_ACCOUNT_ID`): `post_limit_order`
 (только лимитные заявки; `lots` — лоты, не штуки; `idempotency_key` возвращается и
 переиспользуется при ретрае), `cancel_order`, `get_orders`, `get_order_state`.
 
-Автономный интрадей-контур для Orca Bot (`scripts/orca-bot/`):
-- `intraday_precheck.py` — двухступенчатый `--precheck` (`GET /signals/check` за 0 LLM-токенов + опциональный фильтр `BUY_CANDIDATE` через DeepSeek API с безусловным байпасом сигналов риска и `CASH_PARK`);
-- `mcp_cli.py` — автономный Streamable HTTP MCP CLI без внешних зависимостей;
-- `bot_prompt.md` и `orca_setup_commands.sh` — регламент (`SOUL.md`) и команды развёртывания Orca-бота.
+Автономные контуры для Orca Bots (`scripts/orca-bot/`):
+- `intraday_precheck.py` и `bot_prompt.md` — интрадей-контур `moex-intraday-trader` (`GET /signals/check` за 0 LLM-токенов + автопарковка кэша в `TMON@`);
+- `dfa_precheck.py` и `dfa_bot_prompt.md` — контур `dfa-yield-sniper` для смарт-контрактов ЦФА (`GET /dfa/check`, стратегия `Buy-to-Maturity` + снайпер дисконтных оферт Ask);
+- `mcp_cli.py` и `orca_setup_commands.sh` — автономный Streamable HTTP MCP CLI без внешних зависимостей и команды развёртывания обоих ботов.
 
 ## Риск-лимиты (серверные, обойти нельзя)
 
@@ -46,6 +47,12 @@ RUB-инструменты типов `share`/`bond`/`etf` (валютные п�
 дневные счётчики переживают рестарт. При заданном `CASH_PARKING_UID` (например БПИФ
 денежного рынка `TMON@`) свободный кэш может парковаться до `100%` портфеля без плеча
 (`CASH_PARKING_FEE_BPS`, `CASH_PARKING_BUFFER_RUB`), не смешиваясь с лимитом доли `MAX_POSITION_SHARE` для акций.
+При включённом контуре «Цифрового счёта» (`ALLOWED_DFA_ACCOUNT_ID`, `DFA_TRADING_ENABLED=true`)
+действует полностью изолированный набор правил `checkDFA` и отдельный файл счётчиков
+`dfa_counters.json`: только тип `debt_dfa` из `DFA_WHITELIST`, запрет продаж по умолчанию
+(`DFA_ALLOW_SELL=false`, `Buy-to-Maturity`), буфер комиссии `DFA_COMMISSION_BPS` (`20` = 0.20%),
+лимит на группу эмитента `DFA_MAX_ISSUER_SHARE` (`0.25`) и совокупный потолок корзины
+`BBB/BBB+` `DFA_MAX_BBB_SHARE` (`0.20`).
 Аудит: `AUDIT_LOG_FILE` (JSONL с `fsync` и символическими `protojson`-именами enum'ов).
 
 Kill switch: `touch $KILL_SWITCH_FILE` — торговля (включая `post_limit_order` и

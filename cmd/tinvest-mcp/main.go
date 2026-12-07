@@ -58,12 +58,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("counters: %v", err)
 	}
+	dfaCounters, err := risk.NewCounterStore(filepath.Join(cfg.CacheDir, "dfa_counters.json"))
+	if err != nil {
+		log.Fatalf("dfa_counters: %v", err)
+	}
+	riskEng := risk.NewEngine(cfg, counters, audit)
+	riskEng.AttachDFACounters(dfaCounters)
 
 	h := &mcptools.Handlers{
 		Cfg:   cfg,
 		CL:    cl,
 		Cache: instruments.New(filepath.Join(cfg.CacheDir, "instruments.json"), 24*time.Hour, instruments.FetchAll(cl, cfg.ReadToken)),
-		Risk:  risk.NewEngine(cfg, counters, audit),
+		Risk:  riskEng,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

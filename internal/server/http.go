@@ -50,6 +50,38 @@ func signalsCheckHandler(cfg *config.Config, h *mcptools.Handlers) http.Handler 
 	})
 }
 
+func dfaCheckHandler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+
+		ctx, cancel := context.WithTimeout(r.Context(), signalsCheckTimeout)
+		defer cancel()
+
+		res, err := h.CheckDFASignals(ctx)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			if r.Method != http.MethodHead {
+				_ = json.NewEncoder(w).Encode(signalsErrorBody{
+					OK:    false,
+					Error: redactSecrets(err.Error(), cfg),
+				})
+			}
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	})
+}
+
 func redactSecrets(msg string, cfg *config.Config) string {
 	if cfg == nil || msg == "" {
 		return msg

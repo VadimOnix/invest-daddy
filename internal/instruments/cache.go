@@ -292,6 +292,34 @@ func (c *Cache) Resolve(idOrTicker string) (Instrument, bool) {
 	return Instrument{}, false
 }
 
+// Upsert потокобезопасно добавляет или обновляет один инструмент в кэше памяти
+// (используется для ленивого резолва смарт-контрактов ЦФА через GetInstrumentBy,
+// не входящих в базовые списки Shares/Bonds/Etfs/Currencies).
+func (c *Cache) Upsert(in Instrument) {
+	if c == nil || in.UID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	newByUID := make(map[string]Instrument, len(c.byUID)+1)
+	for k, v := range c.byUID {
+		newByUID[k] = v
+	}
+	newByUID[in.UID] = in
+
+	newByTicker := make(map[string][]Instrument, len(c.byTicker)+1)
+	for _, v := range newByUID {
+		key := strings.ToUpper(strings.TrimSpace(v.Ticker))
+		newByTicker[key] = append(newByTicker[key], v)
+	}
+	c.byUID = newByUID
+	c.byTicker = newByTicker
+	if !c.loaded {
+		c.loaded = true
+		c.fetchedAt = time.Now()
+	}
+}
+
 // IsAmbiguousTicker возвращает true, если одному тикеру соответствует более
 // одного инструмента в справочнике (требуется явный UID).
 func (c *Cache) IsAmbiguousTicker(ticker string) bool {
@@ -419,6 +447,44 @@ func FetchAll(cl *tinvest.Clients, token func() string) FetchFunc {
 			out = append(out, Instrument{UID: cu.GetUid(), FIGI: cu.GetFigi(), Ticker: cu.GetTicker(),
 				ClassCode: cu.GetClassCode(), Name: cu.GetName(), Currency: cu.GetCurrency(), Type: "currency",
 				Lot: cu.GetLot(), MinPriceIncrement: tinvest.QuotationToFloat(cu.GetMinPriceIncrement())})
+		}
+		// Best-effort подгрузка смарт-контрактов ЦФА (class=DFA / debt_dfa):
+		// у T-Invest нет отдельного bulk-метода Dfas(), поэтому опрашиваем FindInstrument("NDM_").
+		if dfas, derr := cl.Instruments.FindInstrument(ctx, &investapi.FindInstrumentRequest{Query: "NDM_"}); derr == nil && dfas != nil {
+			seenUID := make(map[string]struct{}, len(out))
+			for _, existing := range out {
+				seenUID[existing.UID] = struct{}{}
+			}
+			for _, d := range dfas.GetInstruments() {
+				uid := strings.TrimSpace(d.GetUid())
+				if uid == "" {
+					continue
+				}
+				if _, dup := seenUID[uid]; dup {
+					continue
+				}
+				cls := strings.ToUpper(d.GetClassCode())
+				tp := strings.ToLower(d.GetInstrumentType())
+				if cls != "DFA" && !strings.Contains(tp, "dfa") {
+					continue
+				}
+				seenUID[uid] = struct{}{}
+				lot := d.GetLot()
+				if lot <= 0 {
+					lot = 1
+				}
+				out = append(out, Instrument{
+					UID:               uid,
+					FIGI:              d.GetFigi(),
+					Ticker:            d.GetTicker(),
+					ClassCode:         d.GetClassCode(),
+					Name:              d.GetName(),
+					Currency:          "rub",
+					Type:              "debt_dfa",
+					Lot:               lot,
+					MinPriceIncrement: 0.01,
+				})
+			}
 		}
 		return out, nil
 	}

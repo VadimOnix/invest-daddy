@@ -10,6 +10,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -24,7 +26,17 @@ func (h *Handlers) roCtx(ctx context.Context) context.Context {
 // portfolioTotalRUB вычисляет общую стоимость портфеля в рублях с трёхуровневым
 // фолбэком (общий для GetPortfolio и buildSnapshot, включая «Смарт-счёт»).
 func portfolioTotalRUB(pf *investapi.PortfolioResponse, positionsSum float64) float64 {
+	var hasUnpricedRUBCash bool
+	for _, p := range pf.GetPositions() {
+		if isRUBCashPosition(p) && tinvest.MoneyToFloat(p.GetCurrentPrice()) == 0 && tinvest.QuotationToFloat(p.GetQuantity()) > 0 {
+			hasUnpricedRUBCash = true
+			break
+		}
+	}
 	if v := tinvest.MoneyToFloat(pf.GetTotalAmountPortfolio()); v != 0 {
+		if hasUnpricedRUBCash && positionsSum > v {
+			return positionsSum
+		}
 		return v
 	}
 	var classSum float64
@@ -43,6 +55,70 @@ func portfolioTotalRUB(pf *investapi.PortfolioResponse, positionsSum float64) fl
 
 func isRUBOrEmpty(cur string) bool {
 	return cur == "" || strings.EqualFold(cur, "rub")
+}
+
+func isRUBCashPosition(p *investapi.PortfolioPosition) bool {
+	if p == nil || !strings.EqualFold(p.GetInstrumentType(), "currency") {
+		return false
+	}
+	if strings.EqualFold(p.GetCurrentPrice().GetCurrency(), "rub") {
+		return true
+	}
+	t := strings.ToUpper(strings.TrimSpace(p.GetTicker()))
+	f := strings.ToUpper(strings.TrimSpace(p.GetFigi()))
+	return t == "RUB000UTSTOM" || f == "RUB000UTSTOM" || p.GetInstrumentUid() == "a92e2e25-a698-45cc-a781-167cf465257c"
+}
+
+// resolveInstrument ищет инструмент в кэше, а при промахе по UID делает точечный
+// GetInstrumentBy (актуально для смарт-контрактов ЦФА debt_dfa, не входящих в bulk-списки).
+func (h *Handlers) resolveInstrument(ctx context.Context, idOrTicker string) (instruments.Instrument, bool) {
+	idOrTicker = strings.TrimSpace(idOrTicker)
+	if idOrTicker == "" {
+		return instruments.Instrument{}, false
+	}
+	if inst, ok := h.Cache.Resolve(idOrTicker); ok {
+		return inst, true
+	}
+	if h.Cache.IsAmbiguousTicker(idOrTicker) || h.CL == nil || h.CL.Instruments == nil {
+		return instruments.Instrument{}, false
+	}
+	resp, err := h.CL.Instruments.GetInstrumentBy(h.roCtx(ctx), &investapi.InstrumentRequest{
+		IdType: investapi.InstrumentIdType_INSTRUMENT_ID_TYPE_UID,
+		Id:     idOrTicker,
+	})
+	if err != nil || resp == nil || resp.GetInstrument() == nil {
+		return instruments.Instrument{}, false
+	}
+	in := resp.GetInstrument()
+	if in.GetUid() == "" {
+		return instruments.Instrument{}, false
+	}
+	cur := in.GetCurrency()
+	tp := in.GetInstrumentType()
+	if cur == "" && (strings.EqualFold(in.GetClassCode(), "DFA") || strings.Contains(strings.ToLower(tp), "dfa")) {
+		cur = "rub"
+	}
+	lot := in.GetLot()
+	if lot <= 0 {
+		lot = 1
+	}
+	step := tinvest.QuotationToFloat(in.GetMinPriceIncrement())
+	if step <= 0 && strings.Contains(strings.ToLower(tp), "dfa") {
+		step = 0.01
+	}
+	inst := instruments.Instrument{
+		UID:               in.GetUid(),
+		FIGI:              in.GetFigi(),
+		Ticker:            in.GetTicker(),
+		ClassCode:         in.GetClassCode(),
+		Name:              in.GetName(),
+		Currency:          cur,
+		Type:              tp,
+		Lot:               lot,
+		MinPriceIncrement: step,
+	}
+	h.Cache.Upsert(inst)
+	return inst, true
 }
 
 type AccountOut struct {
@@ -130,6 +206,10 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 		qty := tinvest.QuotationToFloat(p.GetQuantity())
 		cur := tinvest.MoneyToFloat(p.GetCurrentPrice())
 		curCurrency := p.GetCurrentPrice().GetCurrency()
+		if isRUBCashPosition(p) && cur == 0 {
+			cur = 1.0
+			curCurrency = "rub"
+		}
 		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd())
 		nkdCurrency := p.GetCurrentNkd().GetCurrency()
 		if nkd != 0 && curCurrency != "" && nkdCurrency != "" && !strings.EqualFold(curCurrency, nkdCurrency) {
@@ -144,7 +224,10 @@ func (h *Handlers) GetPortfolio(ctx context.Context, _ *mcp.CallToolRequest, in 
 			CurrentPrice: cur,
 			Value:        val,
 		}
-		if inst, ok := h.Cache.Resolve(p.GetInstrumentUid()); ok {
+		if pos.Ticker == "" && p.GetTicker() != "" {
+			pos.Ticker = p.GetTicker()
+		}
+		if inst, ok := h.resolveInstrument(ctx, p.GetInstrumentUid()); ok {
 			pos.Ticker, pos.Name, pos.Lot = inst.Ticker, inst.Name, inst.Lot
 			if pos.Currency == "" {
 				pos.Currency = inst.Currency
@@ -209,6 +292,9 @@ type GetPositionsOut struct {
 func (h *Handlers) GetPositions(ctx context.Context, _ *mcp.CallToolRequest, in GetPositionsIn) (*mcp.CallToolResult, GetPositionsOut, error) {
 	resp, err := h.CL.Operations.GetPositions(h.roCtx(ctx), &investapi.PositionsRequest{AccountId: in.AccountID})
 	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return h.getPositionsFromPortfolioFallback(ctx, in.AccountID)
+		}
 		return nil, GetPositionsOut{}, err
 	}
 	_ = h.Cache.Ensure(ctx)
@@ -228,7 +314,85 @@ func (h *Handlers) GetPositions(ctx context.Context, _ *mcp.CallToolRequest, in 
 	}
 	for _, s := range resp.GetSecurities() {
 		sec := SecurityPositionOut{UID: s.GetInstrumentUid(), Balance: s.GetBalance(), Blocked: s.GetBlocked()}
-		if inst, ok := h.Cache.Resolve(s.GetInstrumentUid()); ok {
+		if inst, ok := h.resolveInstrument(ctx, s.GetInstrumentUid()); ok {
+			sec.Ticker, sec.Name, sec.Lot = inst.Ticker, inst.Name, inst.Lot
+		}
+		out.Securities = append(out.Securities, sec)
+	}
+	return nil, out, nil
+}
+
+// getPositionsFromPortfolioFallback синтезирует остатки денег и бумаг для «Цифрового счёта»
+// (AccountType=7, ЦФА), где метод Operations.GetPositions в T-Invest API возвращает NotFound (50004).
+func (h *Handlers) getPositionsFromPortfolioFallback(ctx context.Context, accountID string) (*mcp.CallToolResult, GetPositionsOut, error) {
+	pf, err := h.CL.Operations.GetPortfolio(h.roCtx(ctx), &investapi.PortfolioRequest{
+		AccountId: accountID,
+		Currency:  investapi.PortfolioRequest_RUB.Enum(),
+	})
+	if err != nil {
+		return nil, GetPositionsOut{}, err
+	}
+	_ = h.Cache.Ensure(ctx)
+	out := GetPositionsOut{
+		Money:      map[string]float64{},
+		Securities: []SecurityPositionOut{},
+	}
+	var blockedRUB float64
+	if ords, oerr := h.CL.Orders.GetOrders(h.roCtx(ctx), &investapi.GetOrdersRequest{AccountId: accountID}); oerr == nil && ords != nil {
+		feeRate := h.Cfg.DFACommissionBps / 10_000.0
+		for _, o := range ords.GetOrders() {
+			if o.GetDirection() != investapi.OrderDirection_ORDER_DIRECTION_BUY {
+				continue
+			}
+			switch o.GetExecutionReportStatus() {
+			case investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_FILL,
+				investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_REJECTED,
+				investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_CANCELLED:
+				continue
+			}
+			rem := o.GetLotsRequested() - o.GetLotsExecuted()
+			if rem <= 0 {
+				continue
+			}
+			secP := tinvest.MoneyToFloat(o.GetInitialSecurityPrice())
+			if secP > 0 {
+				blockedRUB += float64(rem) * secP * (1.0 + feeRate)
+			}
+		}
+	}
+	for _, p := range pf.GetPositions() {
+		qty := tinvest.QuotationToFloat(p.GetQuantity())
+		if isRUBCashPosition(p) {
+			free := qty - blockedRUB
+			if free < 0 {
+				free = 0
+			}
+			out.Money["rub"] += math.Round(free*100) / 100
+			if blockedRUB > 0 {
+				if out.BlockedMoney == nil {
+					out.BlockedMoney = map[string]float64{}
+				}
+				out.BlockedMoney["rub"] = math.Round(blockedRUB*100) / 100
+			}
+			continue
+		}
+		if strings.EqualFold(p.GetInstrumentType(), "currency") {
+			continue
+		}
+		blocked := int64(math.Round(tinvest.QuotationToFloat(p.GetBlockedLots())))
+		tot := int64(math.Round(qty))
+		bal := tot - blocked
+		if bal < 0 {
+			bal = 0
+		}
+		sec := SecurityPositionOut{
+			UID:     p.GetInstrumentUid(),
+			Ticker:  p.GetTicker(),
+			Balance: bal,
+			Blocked: blocked,
+			Lot:     1,
+		}
+		if inst, ok := h.resolveInstrument(ctx, p.GetInstrumentUid()); ok {
 			sec.Ticker, sec.Name, sec.Lot = inst.Ticker, inst.Name, inst.Lot
 		}
 		out.Securities = append(out.Securities, sec)
@@ -758,6 +922,10 @@ type TradingStatusOut struct {
 	OrdersRemainingToday      int      `json:"orders_remaining_today"`
 	TurnoverUsedTodayRUB      float64  `json:"turnover_used_today_rub"`
 	TurnoverRemainingTodayRUB float64  `json:"turnover_remaining_today_rub"`
+	AllowedDFAAccountID       string   `json:"allowed_dfa_account_id,omitempty"`
+	DFATradingAllowed         bool     `json:"dfa_trading_allowed,omitempty"`
+	DFAOrdersRemainingToday   int      `json:"dfa_orders_remaining_today,omitempty"`
+	DFATurnoverRemainingRUB   float64  `json:"dfa_turnover_remaining_today_rub,omitempty"`
 }
 
 func (h *Handlers) GetTradingStatus(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, TradingStatusOut, error) {
@@ -778,6 +946,17 @@ func (h *Handlers) GetTradingStatus(_ context.Context, _ *mcp.CallToolRequest, _
 		turnoverRem = 0
 	}
 
+	dfaAllowed, _ := h.Cfg.DFATradingAllowed()
+	dfaOrdersUsed, dfaTurnoverUsed := h.Risk.DFATodayUsage()
+	dfaOrdersRem := h.Cfg.DFAMaxOrdersPerDay - dfaOrdersUsed
+	if dfaOrdersRem < 0 {
+		dfaOrdersRem = 0
+	}
+	dfaTurnoverRem := h.Cfg.DFAMaxTurnoverPerDay - dfaTurnoverUsed
+	if dfaTurnoverRem < 0 {
+		dfaTurnoverRem = 0
+	}
+
 	return nil, TradingStatusOut{
 		Mode:                      h.Cfg.Mode(),
 		Sandbox:                   h.Cfg.Sandbox,
@@ -795,6 +974,10 @@ func (h *Handlers) GetTradingStatus(_ context.Context, _ *mcp.CallToolRequest, _
 		OrdersRemainingToday:      ordersRem,
 		TurnoverUsedTodayRUB:      turnoverUsed,
 		TurnoverRemainingTodayRUB: turnoverRem,
+		AllowedDFAAccountID:       h.Cfg.AllowedDFAAccountID,
+		DFATradingAllowed:         dfaAllowed,
+		DFAOrdersRemainingToday:   dfaOrdersRem,
+		DFATurnoverRemainingRUB:   dfaTurnoverRem,
 	}, nil
 }
 
@@ -825,4 +1008,6 @@ func RegisterRead(s *mcp.Server, h *Handlers) {
 		Description: "Статус торгов каждого инструмента (NORMAL_TRADING, доступность API и лимитных заявок), фаза сессии Мосбиржи (Europe/Moscow), окна входа/EOD и минуты до закрытия основной и вечерней сессий."}, h.GetMarketStatus)
 	mcp.AddTool(s, &mcp.Tool{Name: "scan_intraday_signals", Annotations: roAnn,
 		Description: "Полный интрадей-скан whitelist и текущих позиций/ордеров на ALLOWED_TRADE_ACCOUNT_ID: сигналы управления риском (STOP_LOSS, TAKE_PROFIT, TIME_STOP_EOD, TIME_STOP, STALE_ORDER), кандидаты BUY_CANDIDATE и детальные метрики 5m/15m + стакана по каждому тикеру."}, h.ScanIntradaySignals)
+	mcp.AddTool(s, &mcp.Tool{Name: "scan_dfa_signals", Annotations: roAnn,
+		Description: "Полный скан «Цифрового счёта» (ALLOWED_DFA_ACCOUNT_ID, смарт-контракты ЦФА Атомайз): текущие позиции и ближайшие погашения, расчёт встроенного НКД (Fair Dirty Price) и чистой доходности Net YTM (после 0.20% комиссии), контроль лимитов эмитента (<=25%) и корзины BBB+ (<=20%), сигналы DFA_SNIPE_BUY, DFA_PASSIVE_BUY, DFA_STALE_ORDER и DFA_DISTRESS_ALERT."}, h.ScanDFASignals)
 }

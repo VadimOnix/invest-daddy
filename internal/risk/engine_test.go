@@ -629,3 +629,113 @@ func TestCashParkingInstrumentRules(t *testing.T) {
 		t.Fatalf("expected normal equity to remain capped by MaxOrderRUB, got %v", err)
 	}
 }
+
+func TestDFARiskIsolation_SellBlocked_IssuerCap_BBBCap_AndSeparateCounters(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		uidVIS2   = "a5c36a00-ed94-494f-9b45-250e44c3862d" // ВИС 2 (IG, VIS)
+		uidVIS3   = "fb6a254b-c602-44e2-9874-7f66c13f00d7" // ВИС 3 (IG, VIS)
+		uidGLRX3  = "1789194e-3b45-47a1-9515-d052f2656bc9" // Глоракс 3 (BBB, GLRX)
+		uidCOLDY2 = "fb5238da-4eb6-4fb4-98d9-4c1a52b3aa78" // COLDY 2 (BBB, TLVN)
+		uidYNML   = "3a97deec-9b75-42ec-b801-4a7d024c800a" // Яндекс Финтех (IG, YNML)
+	)
+	m := map[string]string{
+		"MCP_SECRET":               strings.Repeat("s", 40),
+		"TINVEST_TOKEN_RO":         "ro",
+		"TINVEST_TOKEN_TRADE":      "trade",
+		"TRADING_ENABLED":          "true",
+		"ALLOWED_TRADE_ACCOUNT_ID": "2306508045",
+		"INSTRUMENT_WHITELIST":     "uid-sber",
+		"ALLOWED_DFA_ACCOUNT_ID":   "2303902779",
+		"DFA_TRADING_ENABLED":      "true",
+		"DFA_ALLOW_SELL":           "false",
+		"DFA_WHITELIST":            strings.Join([]string{uidVIS3, uidCOLDY2, uidYNML}, ","),
+		"DFA_MAX_ORDER_RUB":        "35000",
+		"DFA_MAX_ISSUER_SHARE":     "0.25",
+		"DFA_MAX_BBB_SHARE":        "0.20",
+		"DFA_MAX_ORDERS_PER_DAY":   "16",
+		"DFA_MAX_TURNOVER_PER_DAY": "180000",
+		"DFA_COMMISSION_BPS":       "20",
+		"KILL_SWITCH_FILE":         filepath.Join(dir, "ks"),
+	}
+	cfg, err := config.Load(func(k string) string { return m[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := testEngine(t, cfg)
+	dfaCS, err := NewCounterStore(filepath.Join(dir, "dfa_counters.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.AttachDFACounters(dfaCS)
+
+	instYNML := instruments.Instrument{UID: uidYNML, Ticker: "NDM_YNML-PP-FIXPRCNT-04.27", Lot: 1, Currency: "rub", Type: "debt_dfa", MinPriceIncrement: 0.01}
+	instVIS3 := instruments.Instrument{UID: uidVIS3, Ticker: "NDM_VIS-PP-FIXPRCNT-03.27", Lot: 1, Currency: "rub", Type: "debt_dfa", MinPriceIncrement: 0.01}
+	instCOLDY2 := instruments.Instrument{UID: uidCOLDY2, Ticker: "NDM_TLVN-PP-FIXPRCNT-08.27", Lot: 1, Currency: "rub", Type: "debt_dfa", MinPriceIncrement: 0.01}
+
+	dfaSnap := Snapshot{
+		TotalRUB: 164627.23,
+		FreeRUB:  43716.63,
+		PositionValueRUB: map[string]float64{
+			uidVIS2:  100700.00, // 61.17% эмитент VIS
+			uidGLRX3: 20210.60,  // 12.28% корзина BBB
+		},
+		PositionLots: map[string]int64{
+			uidVIS2:  100,
+			uidGLRX3: 20,
+			uidYNML:  5,
+		},
+	}
+
+	// 1. Кросс-счётная изоляция: купить акцию SBER на Цифровом счёте нельзя, и купить ЦФА на акционном счёте нельзя.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2303902779", InstrumentID: "uid-sber", Lots: 1, Price: 250, Direction: "buy",
+	}, sber, dfaSnap); !errors.Is(err, ErrNotWhitelisted) {
+		t.Fatalf("expected equity on DFA account to fail ErrNotWhitelisted, got %v", err)
+	}
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: uidYNML, Lots: 1, Price: 1010, Direction: "buy",
+	}, instYNML, snap()); !errors.Is(err, ErrNotWhitelisted) {
+		t.Fatalf("expected DFA on equity account to fail ErrNotWhitelisted, got %v", err)
+	}
+
+	// 2. Любая продажа на Цифровом счёте при DFA_ALLOW_SELL=false заблокирована.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2303902779", InstrumentID: uidYNML, Lots: 1, Price: 1015, Direction: "sell",
+	}, instYNML, dfaSnap); !errors.Is(err, ErrDFASellForbidden) {
+		t.Fatalf("expected ErrDFASellForbidden, got %v", err)
+	}
+
+	// 3. ВИС 3 блокируется из-за того, что другой выпуск того же эмитента (ВИС 2) уже занимает 61% > 25%.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2303902779", InstrumentID: uidVIS3, Lots: 1, Price: 1010, Direction: "buy",
+	}, instVIS3, dfaSnap); !errors.Is(err, ErrDFAIssuerShare) {
+		t.Fatalf("expected ErrDFAIssuerShare on VIS3, got %v", err)
+	}
+
+	// 4. COLDY 2 (BBB+) на 15 лотов (15 000 ₽ + 20 210.60 ₽ = 21.39% > 20%) блокируется, а на 12 лотов (12 000 ₽ -> 19.57%) проходит.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2303902779", InstrumentID: uidCOLDY2, Lots: 15, Price: 1000, Direction: "buy",
+	}, instCOLDY2, dfaSnap); !errors.Is(err, ErrDFABBBShare) {
+		t.Fatalf("expected ErrDFABBBShare on 15 lots COLDY 2, got %v", err)
+	}
+	resBBB, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2303902779", InstrumentID: uidCOLDY2, Lots: 12, Price: 1000, Direction: "buy",
+	}, instCOLDY2, dfaSnap)
+	if err != nil {
+		t.Fatalf("expected 12 lots COLDY 2 within 20%% BBB bucket to pass, got %v", err)
+	}
+	if resBBB.Sum != 12000 {
+		t.Fatalf("unexpected sum: %.2f", resBBB.Sum)
+	}
+
+	// 5. Дневные счётчики акционного и цифрового счетов полностью изолированы!
+	eqOrders, eqTurn := eng.TodayUsage()
+	dfaOrders, dfaTurn := eng.DFATodayUsage()
+	if eqOrders != 0 || eqTurn != 0 {
+		t.Fatalf("equity counters must remain untouched by DFA order: got %d / %.2f", eqOrders, eqTurn)
+	}
+	if dfaOrders != 1 || dfaTurn != 12000 {
+		t.Fatalf("DFA counters must record 1 / 12000: got %d / %.2f", dfaOrders, dfaTurn)
+	}
+}

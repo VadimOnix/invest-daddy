@@ -41,8 +41,10 @@ type Fake struct {
 	BondsFunc          func(context.Context, *investapi.InstrumentsRequest) (*investapi.BondsResponse, error)
 	EtfsFunc           func(context.Context, *investapi.InstrumentsRequest) (*investapi.EtfsResponse, error)
 	CurrenciesFunc     func(context.Context, *investapi.InstrumentsRequest) (*investapi.CurrenciesResponse, error)
-	BondByFunc         func(context.Context, *investapi.InstrumentRequest) (*investapi.BondResponse, error)
-	GetBondCouponsFunc func(context.Context, *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error)
+	BondByFunc          func(context.Context, *investapi.InstrumentRequest) (*investapi.BondResponse, error)
+	GetInstrumentByFunc func(context.Context, *investapi.InstrumentRequest) (*investapi.InstrumentResponse, error)
+	FindInstrumentFunc  func(context.Context, *investapi.FindInstrumentRequest) (*investapi.FindInstrumentResponse, error)
+	GetBondCouponsFunc  func(context.Context, *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error)
 	PostOrderFunc      func(context.Context, *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error)
 	CancelOrderFunc    func(context.Context, *investapi.CancelOrderRequest) (*investapi.CancelOrderResponse, error)
 	GetOrdersFunc      func(context.Context, *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error)
@@ -178,6 +180,20 @@ func (f *Fake) BondBy(ctx context.Context, r *investapi.InstrumentRequest) (*inv
 		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: BondByFunc not set")
 	}
 	return f.BondByFunc(ctx, r)
+}
+func (f *Fake) GetInstrumentBy(ctx context.Context, r *investapi.InstrumentRequest) (*investapi.InstrumentResponse, error) {
+	f.record(ctx, "GetInstrumentBy")
+	if f.GetInstrumentByFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetInstrumentByFunc not set")
+	}
+	return f.GetInstrumentByFunc(ctx, r)
+}
+func (f *Fake) FindInstrument(ctx context.Context, r *investapi.FindInstrumentRequest) (*investapi.FindInstrumentResponse, error) {
+	f.record(ctx, "FindInstrument")
+	if f.FindInstrumentFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: FindInstrumentFunc not set")
+	}
+	return f.FindInstrumentFunc(ctx, r)
 }
 func (f *Fake) GetBondCoupons(ctx context.Context, r *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error) {
 	f.record(ctx, "GetBondCoupons")

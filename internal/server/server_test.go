@@ -464,3 +464,34 @@ func TestSignalsCheckSuccessAndUpstreamSecretRedaction(t *testing.T) {
 		t.Fatalf("error body leaked secret/token: %s", errRaw)
 	}
 }
+
+func TestDFACheckEndpointAuthAndJSON(t *testing.T) {
+	ts := httptest.NewServer(testHandler(t))
+	defer ts.Close()
+
+	// Без Bearer-токена /dfa/check обязан вернуть 401 Unauthorized.
+	unauthResp, err := http.Get(ts.URL + "/dfa/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /dfa/check without auth: got %d, want 401", unauthResp.StatusCode)
+	}
+
+	// С валидным Bearer-токеном (и не настроенным ALLOWED_DFA_ACCOUNT_ID) возвращает чистый JSON 200 OK с actionable=false.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/dfa/check", nil)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dfa/check with auth: got %d (%s)", resp.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), `"ok":true`) || !strings.Contains(string(raw), `"signals":[]`) {
+		t.Fatalf("unexpected /dfa/check JSON: %s", raw)
+	}
+}

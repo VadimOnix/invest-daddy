@@ -83,6 +83,20 @@ type Config struct {
 	CashParkingMaxSpreadBps float64
 	CashParkingFeeBps       float64
 
+	// Изолированный контур «Цифрового счёта» (ЦФА / смарт-контракты Атомайз, debt_dfa).
+	AllowedDFAAccountID  string
+	DFATradingEnabled    bool
+	DFAAllowSell         bool
+	DFAWhitelist         map[string]struct{}
+	DFAMaxOrderRUB       float64
+	DFAMaxIssuerShare    float64
+	DFAMaxBBBShare       float64
+	DFAMaxOrdersPerDay   int
+	DFAMaxTurnoverPerDay float64
+	DFACommissionBps     float64
+	DFAMinSweepRUB       float64
+	DFADistressBidPct    float64
+
 	CacheDir     string
 	AuditLogFile string
 	AppName      string
@@ -108,6 +122,14 @@ func Load(getenv func(string) string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	dfaTradingEnabled, err := parseBool(getenv("DFA_TRADING_ENABLED"), "DFA_TRADING_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+	dfaAllowSell, err := parseBool(getenv("DFA_ALLOW_SELL"), "DFA_ALLOW_SELL", false)
+	if err != nil {
+		return nil, err
+	}
 
 	c := &Config{
 		ListenAddr:            get("LISTEN_ADDR", "127.0.0.1:8080"),
@@ -119,11 +141,15 @@ func Load(getenv func(string) string) (*Config, error) {
 		AllowedTradeAccountID: strings.TrimSpace(getenv("ALLOWED_TRADE_ACCOUNT_ID")),
 		TradingEnabled:        tradingEnabled,
 		PaperTrading:          paperTrading,
+		AllowedDFAAccountID:   strings.TrimSpace(getenv("ALLOWED_DFA_ACCOUNT_ID")),
+		DFATradingEnabled:     dfaTradingEnabled,
+		DFAAllowSell:          dfaAllowSell,
 		KillSwitchFile:        get("KILL_SWITCH_FILE", "./data/killswitch"),
 		CacheDir:              get("CACHE_DIR", "./data"),
 		AuditLogFile:          get("AUDIT_LOG_FILE", "./data/audit.jsonl"),
 		AppName:               get("TINVEST_APP_NAME", "VadimOnix.invest-daddy"),
 		Whitelist:             map[string]struct{}{},
+		DFAWhitelist:          map[string]struct{}{},
 	}
 	c.Endpoint = get("TINVEST_ENDPOINT", map[bool]string{true: sandboxEndpoint, false: prodEndpoint}[c.Sandbox])
 
@@ -159,6 +185,60 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 	if !(c.CashParkingFeeBps >= 0 && c.CashParkingFeeBps <= 500) {
 		return nil, fmt.Errorf("CASH_PARKING_FEE_BPS must be in [0, 500], got %v", c.CashParkingFeeBps)
+	}
+
+	for _, item := range strings.Split(getenv("DFA_WHITELIST"), ",") {
+		if s := strings.TrimSpace(item); s != "" {
+			c.DFAWhitelist[s] = struct{}{}
+		}
+	}
+	if c.DFAMaxOrderRUB, err = parseFloat(get("DFA_MAX_ORDER_RUB", "35000"), "DFA_MAX_ORDER_RUB"); err != nil {
+		return nil, err
+	}
+	if c.DFAMaxIssuerShare, err = parseFloat(get("DFA_MAX_ISSUER_SHARE", "0.25"), "DFA_MAX_ISSUER_SHARE"); err != nil {
+		return nil, err
+	}
+	if c.DFAMaxBBBShare, err = parseFloat(get("DFA_MAX_BBB_SHARE", "0.20"), "DFA_MAX_BBB_SHARE"); err != nil {
+		return nil, err
+	}
+	if c.DFAMaxOrdersPerDay, err = strconv.Atoi(get("DFA_MAX_ORDERS_PER_DAY", "16")); err != nil {
+		return nil, fmt.Errorf("DFA_MAX_ORDERS_PER_DAY: %w", err)
+	}
+	if c.DFAMaxTurnoverPerDay, err = parseFloat(get("DFA_MAX_TURNOVER_PER_DAY", "180000"), "DFA_MAX_TURNOVER_PER_DAY"); err != nil {
+		return nil, err
+	}
+	if c.DFACommissionBps, err = parseFloat(get("DFA_COMMISSION_BPS", "20"), "DFA_COMMISSION_BPS"); err != nil {
+		return nil, err
+	}
+	if c.DFAMinSweepRUB, err = parseFloat(get("DFA_MIN_SWEEP_RUB", "2000"), "DFA_MIN_SWEEP_RUB"); err != nil {
+		return nil, err
+	}
+	if c.DFADistressBidPct, err = parseFloat(get("DFA_DISTRESS_BID_PCT", "96.0"), "DFA_DISTRESS_BID_PCT"); err != nil {
+		return nil, err
+	}
+	if !(c.DFAMaxOrderRUB > 0) {
+		return nil, fmt.Errorf("DFA_MAX_ORDER_RUB must be > 0, got %v", c.DFAMaxOrderRUB)
+	}
+	if !(c.DFAMaxIssuerShare > 0 && c.DFAMaxIssuerShare <= 1) {
+		return nil, fmt.Errorf("DFA_MAX_ISSUER_SHARE must be in (0, 1], got %v", c.DFAMaxIssuerShare)
+	}
+	if !(c.DFAMaxBBBShare >= 0 && c.DFAMaxBBBShare <= 1) {
+		return nil, fmt.Errorf("DFA_MAX_BBB_SHARE must be in [0, 1], got %v", c.DFAMaxBBBShare)
+	}
+	if c.DFAMaxOrdersPerDay <= 0 {
+		return nil, fmt.Errorf("DFA_MAX_ORDERS_PER_DAY must be > 0, got %d", c.DFAMaxOrdersPerDay)
+	}
+	if !(c.DFAMaxTurnoverPerDay > 0) {
+		return nil, fmt.Errorf("DFA_MAX_TURNOVER_PER_DAY must be > 0, got %v", c.DFAMaxTurnoverPerDay)
+	}
+	if !(c.DFACommissionBps >= 0 && c.DFACommissionBps <= 1000) {
+		return nil, fmt.Errorf("DFA_COMMISSION_BPS must be in [0, 1000], got %v", c.DFACommissionBps)
+	}
+	if !(c.DFAMinSweepRUB >= 0 && c.DFAMinSweepRUB <= 5_000_000) {
+		return nil, fmt.Errorf("DFA_MIN_SWEEP_RUB must be in [0, 5000000], got %v", c.DFAMinSweepRUB)
+	}
+	if !(c.DFADistressBidPct >= 0 && c.DFADistressBidPct <= 100) {
+		return nil, fmt.Errorf("DFA_DISTRESS_BID_PCT must be in [0, 100], got %v", c.DFADistressBidPct)
 	}
 
 	if c.MaxOrderRUB, err = parseFloat(get("MAX_ORDER_RUB", "10000"), "MAX_ORDER_RUB"); err != nil {
@@ -436,8 +516,22 @@ func Load(getenv func(string) string) (*Config, error) {
 		}
 	}
 	if c.PaperTrading {
-		if c.AllowedTradeAccountID == "" {
-			return nil, fmt.Errorf("PAPER_TRADING requires ALLOWED_TRADE_ACCOUNT_ID")
+		if c.AllowedTradeAccountID == "" && c.AllowedDFAAccountID == "" {
+			return nil, fmt.Errorf("PAPER_TRADING requires ALLOWED_TRADE_ACCOUNT_ID or ALLOWED_DFA_ACCOUNT_ID")
+		}
+	}
+	if c.AllowedTradeAccountID != "" && c.AllowedDFAAccountID != "" && c.AllowedTradeAccountID == c.AllowedDFAAccountID {
+		return nil, fmt.Errorf("ALLOWED_DFA_ACCOUNT_ID must be separate from ALLOWED_TRADE_ACCOUNT_ID")
+	}
+	if c.DFATradingEnabled {
+		if c.PaperTrading {
+			return nil, fmt.Errorf("DFA_TRADING_ENABLED and PAPER_TRADING are mutually exclusive")
+		}
+		if c.TradeToken() == "" {
+			return nil, fmt.Errorf("DFA_TRADING_ENABLED requires a trade token")
+		}
+		if c.AllowedDFAAccountID == "" {
+			return nil, fmt.Errorf("DFA_TRADING_ENABLED requires ALLOWED_DFA_ACCOUNT_ID")
 		}
 	}
 	return c, nil
@@ -514,6 +608,51 @@ func (c *Config) IsCashParkingUID(uid string) bool {
 		return false
 	}
 	return strings.EqualFold(c.CashParkingUID, strings.TrimSpace(uid))
+}
+
+func (c *Config) IsDFAAccount(accountID string) bool {
+	return c != nil && c.AllowedDFAAccountID != "" && accountID == c.AllowedDFAAccountID
+}
+
+func (c *Config) InDFAWhitelist(idOrTicker string) bool {
+	if c == nil || len(c.DFAWhitelist) == 0 {
+		return false
+	}
+	if _, ok := c.DFAWhitelist[idOrTicker]; ok {
+		return true
+	}
+	for k := range c.DFAWhitelist {
+		if strings.EqualFold(k, idOrTicker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) DFATradingAllowed() (bool, string) {
+	if !c.DFATradingEnabled && !c.PaperTrading {
+		return false, "DFA trading disabled by DFA_TRADING_ENABLED"
+	}
+	if c.AllowedDFAAccountID == "" {
+		return false, "ALLOWED_DFA_ACCOUNT_ID is not set"
+	}
+	if len(c.DFAWhitelist) == 0 {
+		return false, "DFA_WHITELIST is empty"
+	}
+	switch _, err := os.Stat(c.KillSwitchFile); {
+	case err == nil:
+		return false, "kill switch active"
+	case !os.IsNotExist(err):
+		return false, "kill switch state unknown"
+	}
+	return true, ""
+}
+
+func (c *Config) TradingAllowedForAccount(accountID string) (bool, string) {
+	if c.IsDFAAccount(accountID) {
+		return c.DFATradingAllowed()
+	}
+	return c.TradingAllowed()
 }
 
 func (c *Config) Mode() string {

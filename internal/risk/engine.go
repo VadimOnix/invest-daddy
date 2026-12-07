@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/VadimOnix/invest-daddy/internal/config"
+	"github.com/VadimOnix/invest-daddy/internal/dfa"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
@@ -29,6 +30,9 @@ var (
 	ErrShortForbidden      = errors.New("sell exceeds current position (shorts forbidden)")
 	ErrInsufficientCash    = errors.New("not enough free RUB (margin forbidden)")
 	ErrPositionShare       = errors.New("position would exceed MAX_POSITION_SHARE")
+	ErrDFASellForbidden    = errors.New("DFA sell orders are disabled (Buy-to-Maturity policy)")
+	ErrDFAIssuerShare      = errors.New("DFA issuer concentration would exceed DFA_MAX_ISSUER_SHARE")
+	ErrDFABBBShare         = errors.New("DFA BBB-tier bucket would exceed DFA_MAX_BBB_SHARE")
 )
 
 // instrumentTypes — допустимые instruments.Instrument.Type для торговли.
@@ -67,10 +71,11 @@ type Snapshot struct {
 }
 
 type Engine struct {
-	cfg      *config.Config
-	counters *CounterStore
-	audit    *Audit
-	today    func() string
+	cfg         *config.Config
+	counters    *CounterStore
+	dfaCounters *CounterStore
+	audit       *Audit
+	today       func() string
 }
 
 // NewEngine паникует на nil-зависимостях: без счётчиков или аудит-лога
@@ -93,15 +98,38 @@ func NewEngine(cfg *config.Config, counters *CounterStore, audit *Audit) *Engine
 		today: func() string { return time.Now().UTC().Format("2006-01-02") }}
 }
 
+// AttachDFACounters подключает отдельный изолированный CounterStore для «Цифрового счёта» (ЦФА),
+// чтобы лимиты заявок и оборота по ЦФА и интрадей-акциям никогда не смешивались.
+func (e *Engine) AttachDFACounters(cs *CounterStore) {
+	if e != nil {
+		e.dfaCounters = cs
+	}
+}
+
 // Audit возвращает аудит-лог для событий вне CheckOrder (тела заявок и ответов).
 func (e *Engine) Audit() *Audit { return e.audit }
 
-// TodayUsage возвращает текущий дневной расход лимитов (число заявок и оборот в ₽).
+// TodayUsage возвращает текущий дневной расход лимитов основного счёта (число заявок и оборот в ₽).
 func (e *Engine) TodayUsage() (orders int, turnover float64) {
 	if e == nil || e.counters == nil {
 		return 0, 0
 	}
 	return e.counters.Get(e.today())
+}
+
+// DFATodayUsage возвращает текущий дневной расход лимитов «Цифрового счёта».
+func (e *Engine) DFATodayUsage() (orders int, turnover float64) {
+	if e == nil {
+		return 0, 0
+	}
+	store := e.dfaCounters
+	if store == nil {
+		store = e.counters
+	}
+	if store == nil {
+		return 0, 0
+	}
+	return store.Get(e.today())
 }
 
 // Reservation — забронированное место в дневных счётчиках, выданное
@@ -153,15 +181,32 @@ func (r *Reservation) Release() error {
 // НЕ превращаем: подменять настоящую причину отказа заявки на "аудит
 // недоступен" было бы неверно, а след в логе всё равно остался.
 func (e *Engine) CheckOrder(in OrderIntent, inst instruments.Instrument, snap Snapshot) (*Reservation, error) {
-	sum, err := e.check(in, inst, snap)
+	isDFA := e.cfg.IsDFAAccount(in.AccountID)
+	var sum float64
+	var err error
+	if isDFA {
+		sum, err = e.checkDFA(in, inst, snap)
+	} else {
+		sum, err = e.check(in, inst, snap)
+	}
 
 	var res *Reservation
 	if err == nil {
 		date := e.today()
-		if rerr := e.counters.Reserve(date, sum, e.cfg.MaxOrdersPerDay, e.cfg.MaxTurnoverPerDay); rerr != nil {
+		store := e.counters
+		maxOrders := e.cfg.MaxOrdersPerDay
+		maxTurnover := e.cfg.MaxTurnoverPerDay
+		if isDFA {
+			if e.dfaCounters != nil {
+				store = e.dfaCounters
+			}
+			maxOrders = e.cfg.DFAMaxOrdersPerDay
+			maxTurnover = e.cfg.DFAMaxTurnoverPerDay
+		}
+		if rerr := store.Reserve(date, sum, maxOrders, maxTurnover); rerr != nil {
 			err = rerr
 		} else {
-			res = &Reservation{Sum: sum, store: e.counters, date: date}
+			res = &Reservation{Sum: sum, store: store, date: date}
 		}
 	}
 
@@ -309,6 +354,120 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 		share := (existingVal + sum) / total
 		if !(share <= maxShare) || math.IsInf(share, 0) {
 			return 0, fmt.Errorf("%w: %.4f > %.4f", ErrPositionShare, share, maxShare)
+		}
+	}
+	return sum, nil
+}
+
+// checkDFA проверяет заявку строго в изолированном контуре «Цифрового счёта» (смарт-контракты debt_dfa):
+//   - только ALLOWED_DFA_ACCOUNT_ID и только тип "debt_dfa" из DFA_WHITELIST в RUB;
+//   - продажи запрещены по умолчанию (DFA_ALLOW_SELL=false, стратегия Buy-to-Maturity);
+//   - комиссия покупки DFA_COMMISSION_BPS (20 bps = 0.20%), без маржи;
+//   - лимит на одного эмитента (включая разные выпуски того же эмитента, например ВИС 2 + ВИС 3) <= DFA_MAX_ISSUER_SHARE (25%);
+//   - совокупный лимит корзины BBB/BBB+ (включая уже удерживаемый Глоракс 3) <= DFA_MAX_BBB_SHARE (20%).
+func (e *Engine) checkDFA(in OrderIntent, inst instruments.Instrument, snap Snapshot) (float64, error) {
+	if !e.cfg.IsDFAAccount(in.AccountID) {
+		return 0, fmt.Errorf("%w: %q", ErrAccountForbidden, in.AccountID)
+	}
+	if ok, reason := e.cfg.DFATradingAllowed(); !ok {
+		return 0, fmt.Errorf("%w: %s", ErrTradingDisabled, reason)
+	}
+	if in.InstrumentID != inst.UID {
+		return 0, fmt.Errorf("%w: instrument mismatch: intent=%q resolved=%q", ErrInvalidOrder, in.InstrumentID, inst.UID)
+	}
+	if !e.cfg.InDFAWhitelist(inst.UID) {
+		return 0, fmt.Errorf("%w: %s (%s) not in DFA_WHITELIST", ErrNotWhitelisted, inst.Ticker, inst.UID)
+	}
+	if !strings.EqualFold(inst.Currency, "rub") {
+		return 0, fmt.Errorf("%w: %s is %s", ErrUnsupportedCurrency, inst.Ticker, inst.Currency)
+	}
+	if !strings.EqualFold(inst.Type, "debt_dfa") {
+		return 0, fmt.Errorf("%w: instrument type %q is not debt_dfa", ErrNotWhitelisted, inst.Type)
+	}
+	if inst.Lot <= 0 {
+		return 0, fmt.Errorf("%w: instrument lot must be positive, got %d", ErrInvalidOrder, inst.Lot)
+	}
+	if in.Lots <= 0 {
+		return 0, fmt.Errorf("%w: lots must be positive, got %d", ErrInvalidOrder, in.Lots)
+	}
+	if !(in.Price > 0) || math.IsInf(in.Price, 0) || in.Price > 1e9 {
+		return 0, fmt.Errorf("%w: price must be a positive finite number <= 1e9, got %v", ErrInvalidOrder, in.Price)
+	}
+	priceQ := tinvest.FloatToQuotation(in.Price)
+	priceNanos, okP := quotationNanos(priceQ)
+	if !okP || priceNanos <= 0 {
+		return 0, fmt.Errorf("%w: quantized price must be >= 1e-9 RUB, got %v", ErrInvalidOrder, in.Price)
+	}
+	if math.IsNaN(inst.MinPriceIncrement) || math.IsInf(inst.MinPriceIncrement, 0) || inst.MinPriceIncrement < 0 {
+		return 0, fmt.Errorf("%w: invalid instrument min_price_increment %v", ErrInvalidOrder, inst.MinPriceIncrement)
+	}
+	if inst.MinPriceIncrement > 0 {
+		stepNanos, okS := stepInRubNanos(inst)
+		if !okS || stepNanos <= 0 || priceNanos%stepNanos != 0 {
+			return 0, fmt.Errorf("%w: price %v RUB is not a multiple of price step %v RUB", ErrInvalidOrder, in.Price, float64(stepNanos)/1e9)
+		}
+	}
+	if in.Direction != "buy" && in.Direction != "sell" {
+		return 0, fmt.Errorf("%w: direction must be \"buy\" or \"sell\", got %q", ErrInvalidOrder, in.Direction)
+	}
+	if in.Direction == "sell" {
+		if !e.cfg.DFAAllowSell {
+			return 0, fmt.Errorf("%w: %s", ErrDFASellForbidden, inst.Ticker)
+		}
+		if snap.PositionLots[inst.UID] < in.Lots {
+			return 0, fmt.Errorf("%w: have %d lots, selling %d", ErrShortForbidden, snap.PositionLots[inst.UID], in.Lots)
+		}
+	}
+
+	unitGross := tinvest.QuotationToFloat(priceQ)
+	sum := float64(in.Lots) * float64(inst.Lot) * unitGross
+	if !(sum > 0) || math.IsInf(sum, 0) {
+		return 0, fmt.Errorf("%w: order sum is not a positive finite number (%v)", ErrInvalidOrder, sum)
+	}
+	if !(sum <= e.cfg.DFAMaxOrderRUB) || math.IsInf(e.cfg.DFAMaxOrderRUB, 0) {
+		return 0, fmt.Errorf("%w: %.2f > %.2f (DFA_MAX_ORDER_RUB)", ErrOrderTooBig, sum, e.cfg.DFAMaxOrderRUB)
+	}
+
+	if in.Direction == "buy" {
+		if !(e.cfg.DFACommissionBps >= 0) || math.IsInf(e.cfg.DFACommissionBps, 0) {
+			return 0, fmt.Errorf("%w: invalid dfa_commission_bps %v", ErrInvalidOrder, e.cfg.DFACommissionBps)
+		}
+		feeRate := e.cfg.DFACommissionBps / 10_000.0
+		requiredCash := sum * (1.0 + feeRate)
+		if !(requiredCash > 0) || math.IsInf(requiredCash, 0) || !(snap.FreeRUB >= requiredCash) {
+			return 0, fmt.Errorf("%w: free %.2f < %.2f (DFA order %.2f + commission %.2f%%)", ErrInsufficientCash, snap.FreeRUB, requiredCash, sum, feeRate*100)
+		}
+		total := snap.TotalRUB
+		if !(total > 0) || math.IsInf(total, 0) {
+			return 0, fmt.Errorf("%w: portfolio total unknown (%v)", ErrDFAIssuerShare, total)
+		}
+
+		targetIssuer := dfa.IssuerKeyFor(inst.UID, inst.Ticker)
+		var issuerExposure, bbbExposure float64
+		for heldUID, val := range snap.PositionValueRUB {
+			if math.IsNaN(val) || math.IsInf(val, 0) {
+				return 0, fmt.Errorf("%w: existing position value invalid (%v)", ErrDFAIssuerShare, val)
+			}
+			if val <= 0 {
+				continue
+			}
+			if strings.EqualFold(dfa.IssuerKeyFor(heldUID, ""), targetIssuer) {
+				issuerExposure += val
+			}
+			if dfa.TierFor(heldUID) == dfa.TierBBB {
+				bbbExposure += val
+			}
+		}
+
+		issuerShare := (issuerExposure + sum) / total
+		if !(issuerShare <= e.cfg.DFAMaxIssuerShare) || math.IsInf(issuerShare, 0) {
+			return 0, fmt.Errorf("%w: issuer %s %.4f > %.4f", ErrDFAIssuerShare, targetIssuer, issuerShare, e.cfg.DFAMaxIssuerShare)
+		}
+		if dfa.TierFor(inst.UID) == dfa.TierBBB {
+			bbbShare := (bbbExposure + sum) / total
+			if !(bbbShare <= e.cfg.DFAMaxBBBShare) || math.IsInf(bbbShare, 0) {
+				return 0, fmt.Errorf("%w: BBB bucket %.4f > %.4f", ErrDFABBBShare, bbbShare, e.cfg.DFAMaxBBBShare)
+			}
 		}
 	}
 	return sum, nil

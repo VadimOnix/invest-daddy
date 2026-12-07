@@ -28,10 +28,16 @@ func (h *Handlers) tradeCtx(ctx context.Context) context.Context {
 // риск-движку — заявка/запрос на чужой счёт не должны оставить след в виде
 // сетевого вызова или израсходованного дневного лимита.
 func (h *Handlers) guardAccount(accountID string) error {
-	if accountID == "" || accountID != h.Cfg.AllowedTradeAccountID {
+	if accountID == "" {
 		return fmt.Errorf("%w: %q", risk.ErrAccountForbidden, accountID)
 	}
-	return nil
+	if h.Cfg.AllowedTradeAccountID != "" && accountID == h.Cfg.AllowedTradeAccountID {
+		return nil
+	}
+	if h.Cfg.IsDFAAccount(accountID) {
+		return nil
+	}
+	return fmt.Errorf("%w: %q", risk.ErrAccountForbidden, accountID)
 }
 
 // isDefinitiveRejection отличает ОКОНЧАТЕЛЬНЫЙ отказ брокера/шлюза (заявка
@@ -94,14 +100,23 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 		return risk.Snapshot{}, fmt.Errorf("get portfolio: %w", err)
 	}
 	var positionsSum float64
+	var portfolioRUBCash float64
+	portfolioLots := map[string]int64{}
 	for _, p := range pf.GetPositions() {
 		qty := tinvest.QuotationToFloat(p.GetQuantity())
 		cur := tinvest.MoneyToFloat(p.GetCurrentPrice())
 		curCurrency := p.GetCurrentPrice().GetCurrency()
+		if isRUBCashPosition(p) {
+			portfolioRUBCash += qty
+			if cur == 0 {
+				cur = 1.0
+				curCurrency = "rub"
+			}
+		}
 		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd())
 		nkdCurrency := p.GetCurrentNkd().GetCurrency()
 		if curCurrency == "" {
-			if inst, ok := h.Cache.Resolve(p.GetInstrumentUid()); ok {
+			if inst, ok := h.resolveInstrument(ctx, p.GetInstrumentUid()); ok {
 				curCurrency = inst.Currency
 			}
 		}
@@ -112,41 +127,68 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 			return risk.Snapshot{}, fmt.Errorf("position %s has non-RUB NKD currency %q", p.GetInstrumentUid(), nkdCurrency)
 		}
 		val := qty*cur + qty*nkd
-		snap.PositionValueRUB[p.GetInstrumentUid()] += val
+		if !isRUBCashPosition(p) && !strings.EqualFold(p.GetInstrumentType(), "currency") {
+			snap.PositionValueRUB[p.GetInstrumentUid()] += val
+			blocked := int64(math.Round(tinvest.QuotationToFloat(p.GetBlockedLots())))
+			tot := int64(math.Round(qty))
+			if inst, ok := h.resolveInstrument(ctx, p.GetInstrumentUid()); ok && inst.Lot > 0 {
+				tot = tot / int64(inst.Lot)
+			}
+			avail := tot - blocked
+			if avail < 0 {
+				avail = 0
+			}
+			portfolioLots[p.GetInstrumentUid()] = avail
+		}
 		if val > 0 {
 			positionsSum += val
 		}
 	}
 	snap.TotalRUB = portfolioTotalRUB(pf, positionsSum)
 
+	usedPortfolioFallback := false
 	pos, err := h.CL.Operations.GetPositions(h.roCtx(ctx), &investapi.PositionsRequest{AccountId: accountID})
 	if err != nil {
-		return risk.Snapshot{}, fmt.Errorf("get positions: %w", err)
-	}
-	if pos.GetLimitsLoadingInProgress() {
-		return risk.Snapshot{}, fmt.Errorf("broker positions limits loading in progress, retry shortly")
-	}
-	var blockedRUB float64
-	for _, m := range pos.GetMoney() {
-		if strings.EqualFold(m.GetCurrency(), "rub") {
-			snap.FreeRUB += tinvest.MoneyToFloat(m)
+		if status.Code(err) == codes.NotFound && h.Cfg.IsDFAAccount(accountID) {
+			// На «Цифровом счёте» (AccountType=7, ЦФА) T-Invest API не поддерживает GetPositions (50004 NotFound);
+			// синтезируем кэш и доступные лоты из GetPortfolio и вычитаем активные BUY-заявки ниже.
+			usedPortfolioFallback = true
+			snap.FreeRUB = portfolioRUBCash
+			if snap.FreeRUB < 0 {
+				snap.FreeRUB = 0
+			}
+			for uid, lots := range portfolioLots {
+				snap.PositionLots[uid] = lots
+			}
+		} else {
+			return risk.Snapshot{}, fmt.Errorf("get positions: %w", err)
 		}
-	}
-	for _, m := range pos.GetBlocked() {
-		if strings.EqualFold(m.GetCurrency(), "rub") {
-			blockedRUB += tinvest.MoneyToFloat(m)
+	} else {
+		if pos.GetLimitsLoadingInProgress() {
+			return risk.Snapshot{}, fmt.Errorf("broker positions limits loading in progress, retry shortly")
 		}
-	}
-	snap.FreeRUB -= blockedRUB
-	if snap.FreeRUB < 0 {
-		snap.FreeRUB = 0
-	}
-	for _, s := range pos.GetSecurities() {
-		inst, ok := h.Cache.Resolve(s.GetInstrumentUid())
-		if !ok || inst.Lot <= 0 {
-			continue // без известной лотности позицию в лоты не пересчитать — пропускаем, а не гадаем
+		var blockedRUB float64
+		for _, m := range pos.GetMoney() {
+			if strings.EqualFold(m.GetCurrency(), "rub") {
+				snap.FreeRUB += tinvest.MoneyToFloat(m)
+			}
 		}
-		snap.PositionLots[s.GetInstrumentUid()] = s.GetBalance() / int64(inst.Lot)
+		for _, m := range pos.GetBlocked() {
+			if strings.EqualFold(m.GetCurrency(), "rub") {
+				blockedRUB += tinvest.MoneyToFloat(m)
+			}
+		}
+		snap.FreeRUB -= blockedRUB
+		if snap.FreeRUB < 0 {
+			snap.FreeRUB = 0
+		}
+		for _, s := range pos.GetSecurities() {
+			inst, ok := h.resolveInstrument(ctx, s.GetInstrumentUid())
+			if !ok || inst.Lot <= 0 {
+				continue // без известной лотности позицию в лоты не пересчитать — пропускаем, а не гадаем
+			}
+			snap.PositionLots[s.GetInstrumentUid()] = s.GetBalance() / int64(inst.Lot)
+		}
 	}
 
 	// Открытые BUY-заявки уже резервируют долю портфеля под инструмент, хотя ещё
@@ -185,7 +227,7 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 			if !isRUBOrEmpty(secPriceMV.GetCurrency()) {
 				continue
 			}
-			oi, ok := h.Cache.Resolve(o.GetInstrumentUid())
+			oi, ok := h.resolveInstrument(ctx, o.GetInstrumentUid())
 			if !ok || oi.Lot <= 0 {
 				return risk.Snapshot{}, fmt.Errorf("cannot resolve lot size for active buy order %s (%s)", o.GetOrderId(), o.GetInstrumentUid())
 			}
@@ -202,6 +244,13 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 			return risk.Snapshot{}, fmt.Errorf("invalid exposure %v for active buy order %s", exposure, o.GetOrderId())
 		}
 		snap.PositionValueRUB[o.GetInstrumentUid()] += exposure
+		if usedPortfolioFallback {
+			feeRate := h.Cfg.DFACommissionBps / 10_000.0
+			snap.FreeRUB -= exposure * (1.0 + feeRate)
+			if snap.FreeRUB < 0 {
+				snap.FreeRUB = 0
+			}
+		}
 	}
 
 	if h.Cfg.PaperTrading {
@@ -283,7 +332,7 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: idempotency_key too long (max 36 chars), got %d", risk.ErrInvalidOrder, len(key))
 	}
 	// Быстрый pre-check динамического запрета торговли ДО походов в сеть и кэш.
-	if ok, reason := h.Cfg.TradingAllowed(); !ok {
+	if ok, reason := h.Cfg.TradingAllowedForAccount(in.AccountID); !ok {
 		err := fmt.Errorf("%w: %s", risk.ErrTradingDisabled, reason)
 		if h.Risk != nil && h.Risk.Audit() != nil {
 			_ = h.Risk.Audit().Log("order_check", map[string]any{
@@ -297,14 +346,15 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 	if err := h.Cache.Ensure(ctx); err != nil {
 		return nil, PostLimitOrderOut{}, fmt.Errorf("instrument cache unavailable: %w", err)
 	}
-	inst, ok := h.Cache.Resolve(in.InstrumentID)
+	inst, ok := h.resolveInstrument(ctx, in.InstrumentID)
 	if !ok {
 		if h.Cache.IsAmbiguousTicker(in.InstrumentID) {
 			return nil, PostLimitOrderOut{}, fmt.Errorf("%w: ticker %q is ambiguous (multiple instruments share it), specify exact uid", risk.ErrInvalidOrder, in.InstrumentID)
 		}
 		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: instrument %q not found", risk.ErrInvalidOrder, in.InstrumentID)
 	}
-	if !h.Cfg.InWhitelist(inst.UID) && h.Cache.IsAmbiguousTicker(inst.Ticker) {
+	isDFA := h.Cfg.IsDFAAccount(in.AccountID)
+	if !isDFA && !h.Cfg.InWhitelist(inst.UID) && h.Cache.IsAmbiguousTicker(inst.Ticker) {
 		return nil, PostLimitOrderOut{}, fmt.Errorf("%w: ticker %q is shared by multiple instruments; whitelist exact uid %s", risk.ErrNotWhitelisted, inst.Ticker, inst.UID)
 	}
 	if inst.Type == "bond" {
@@ -394,7 +444,11 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 			return nil, PostLimitOrderOut{}, fmt.Errorf("audit unavailable, paper order refused: %w", logErr)
 		}
 		paperID := "paper-" + key
-		feeRate := h.Cfg.CommissionBps / 10_000
+		feeBps := h.Cfg.CommissionBps
+		if isDFA {
+			feeBps = h.Cfg.DFACommissionBps
+		}
+		feeRate := feeBps / 10_000
 		h.paperMu.Lock()
 		if h.paperOrders == nil {
 			h.paperOrders = map[string]paperOrder{}
@@ -523,7 +577,7 @@ func (h *Handlers) CancelOrder(ctx context.Context, _ *mcp.CallToolRequest, in C
 	if in.OrderID == "" {
 		return nil, CancelOrderOut{}, fmt.Errorf("%w: order_id must not be empty", risk.ErrInvalidOrder)
 	}
-	if ok, reason := h.Cfg.TradingAllowed(); !ok {
+	if ok, reason := h.Cfg.TradingAllowedForAccount(in.AccountID); !ok {
 		return nil, CancelOrderOut{}, fmt.Errorf("%w: %s", risk.ErrTradingDisabled, reason)
 	}
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/VadimOnix/invest-daddy/internal/dfa"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
 	"github.com/VadimOnix/invest-daddy/internal/signals"
 )
@@ -238,6 +239,37 @@ func (h *Handlers) CheckIntradaySignals(ctx context.Context) (signals.CheckRespo
 	res, err := h.newScanner().ScanAt(ctx, nil, h.now())
 	if err != nil {
 		return signals.CheckResponse{}, err
+	}
+	return res.CheckResponse, nil
+}
+
+func (h *Handlers) newDFAScanner() *dfa.Scanner {
+	var usage dfa.UsageFunc
+	if h.Risk != nil {
+		usage = h.Risk.DFATodayUsage
+	}
+	return &dfa.Scanner{
+		Cfg:   h.Cfg,
+		CL:    h.CL,
+		Cache: h.Cache,
+		Usage: usage,
+	}
+}
+
+// ScanDFASignals запускает полный скан «Цифрового счёта» (ALLOWED_DFA_ACCOUNT_ID) и стаканов ЦФА из DFA_WHITELIST.
+func (h *Handlers) ScanDFASignals(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, dfa.ScanResult, error) {
+	res, err := h.newDFAScanner().ScanAt(ctx, h.now())
+	if err != nil {
+		return nil, dfa.ScanResult{}, err
+	}
+	return nil, res, nil
+}
+
+// CheckDFASignals возвращает компактный срез сигналов ЦФА для HTTP-эндпоинта GET /dfa/check.
+func (h *Handlers) CheckDFASignals(ctx context.Context) (dfa.CheckResponse, error) {
+	res, err := h.newDFAScanner().ScanAt(ctx, h.now())
+	if err != nil {
+		return dfa.CheckResponse{}, err
 	}
 	return res.CheckResponse, nil
 }

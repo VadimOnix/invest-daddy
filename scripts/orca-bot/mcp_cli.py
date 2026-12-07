@@ -90,12 +90,16 @@ def resolve_config(
         raw_url = raw_url[:-4].rstrip("/")
 
     allowed_account = get_var("ALLOWED_TRADE_ACCOUNT_ID", DEFAULT_ACCOUNT_ID)
+    allowed_dfa_account = get_var("ALLOWED_DFA_ACCOUNT_ID", "")
+    dfa_allow_sell = get_var("DFA_ALLOW_SELL", "false").strip().lower() in ("1", "true", "yes", "on")
     account_id = (account_override or allowed_account or DEFAULT_ACCOUNT_ID).strip()
 
     return {
         "base_url": raw_url,
         "mcp_secret": get_var("MCP_SECRET", ""),
         "allowed_account_id": allowed_account,
+        "allowed_dfa_account_id": allowed_dfa_account,
+        "dfa_allow_sell": "true" if dfa_allow_sell else "false",
         "account_id": account_id,
     }
 
@@ -341,16 +345,34 @@ class InvestDaddyClient:
         return extract_tool_payload(result)
 
 
-def guard_trade_account(tool_name: str, arguments: Dict[str, Any], allowed_account: str) -> None:
-    """Defense-in-depth client guard ensuring trades only ever target ALLOWED_TRADE_ACCOUNT_ID."""
+def guard_trade_account(
+    tool_name: str,
+    arguments: Dict[str, Any],
+    allowed_account: str,
+    allowed_dfa_account: str = "",
+    dfa_allow_sell: bool = False,
+) -> None:
+    """Defense-in-depth client guard ensuring trades only target configured trade/DFA accounts."""
     if tool_name not in TRADE_TOOLS:
         return
     acct = str(arguments.get("account_id", "")).strip()
-    if not allowed_account:
+    allowed = [a.strip() for a in (allowed_account, allowed_dfa_account) if a and a.strip()]
+    if not allowed:
         raise MCPCLIError("Refusing trade call: ALLOWED_TRADE_ACCOUNT_ID is unknown")
-    if acct != allowed_account:
+    if acct not in allowed:
         raise MCPCLIError(
-            f"Refusing {tool_name}: account_id={acct!r} does not match allowed trade account {allowed_account!r}"
+            f"Refusing {tool_name}: account_id={acct!r} does not match allowed trade accounts {allowed!r}"
+        )
+    if (
+        allowed_dfa_account
+        and acct == allowed_dfa_account.strip()
+        and acct != (allowed_account or "").strip()
+        and tool_name == "post_limit_order"
+        and str(arguments.get("direction", "")).strip().lower() == "sell"
+        and not dfa_allow_sell
+    ):
+        raise MCPCLIError(
+            f"Refusing post_limit_order: SELL orders are disabled on DFA account {acct!r} (Buy-to-Maturity policy)"
         )
 
 
@@ -383,6 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("healthz", parents=[common], help="GET /healthz (no auth)")
     sub.add_parser("signals-check", parents=[common], help="GET /signals/check (Bearer MCP_SECRET)")
+    sub.add_parser("dfa-check", parents=[common], help="GET /dfa/check (Bearer MCP_SECRET)")
     sub.add_parser("tools", parents=[common], help="List available MCP tools (tools/list)")
 
     p_call = sub.add_parser("call", parents=[common], help="Invoke an arbitrary MCP tool by name")
@@ -430,6 +453,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_scan = sub.add_parser("scan-signals", parents=[common], help="Call scan_intraday_signals")
     p_scan.add_argument("ids", nargs="*", help="Optional tickers/UIDs (empty = whitelist)")
+
+    sub.add_parser("scan-dfa", parents=[common], help="Call scan_dfa_signals for ALLOWED_DFA_ACCOUNT_ID")
 
     p_po = sub.add_parser("post-limit-order", parents=[common], help="Call post_limit_order (guarded to ALLOWED_TRADE_ACCOUNT_ID)")
     p_po.add_argument("--instrument", required=True, help="Ticker or UID from whitelist")
@@ -504,6 +529,8 @@ def map_subcommand_to_tool(args: argparse.Namespace, account_id: str) -> Tuple[s
         return "get_market_status", ({"ids": args.ids} if args.ids else {})
     if cmd == "scan-signals":
         return "scan_intraday_signals", ({"ids": args.ids} if args.ids else {})
+    if cmd == "scan-dfa":
+        return "scan_dfa_signals", {}
     if cmd == "post-limit-order":
         params = {
             "account_id": account_id,
@@ -533,6 +560,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cmd == "signals-check":
             emit_json(client.get_json("/signals/check", auth=True), compact=args.compact)
             return 0
+        if args.cmd == "dfa-check":
+            emit_json(client.get_json("/dfa/check", auth=True), compact=args.compact)
+            return 0
         if args.cmd == "tools":
             client.initialize()
             try:
@@ -546,7 +576,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 client.close()
 
         tool_name, tool_args = map_subcommand_to_tool(args, cfg["account_id"])
-        guard_trade_account(tool_name, tool_args, cfg["allowed_account_id"])
+        guard_trade_account(
+            tool_name,
+            tool_args,
+            cfg["allowed_account_id"],
+            cfg.get("allowed_dfa_account_id", ""),
+            cfg.get("dfa_allow_sell", "false") == "true",
+        )
 
         client.initialize()
         try:

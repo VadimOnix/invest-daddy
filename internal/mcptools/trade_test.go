@@ -1135,3 +1135,102 @@ func TestSnapshotSkipsUncachedForeignBuyOrderWithEmptyTopLevelCurrency(t *testin
 		t.Fatalf("uncached foreign active order must be skipped cleanly, got: %v", err)
 	}
 }
+
+func TestDFASmartAccount_GetPositions50004Fallback_ZeroPriceRUB_AndPostLimitOrder(t *testing.T) {
+	const (
+		dfaAcc  = "2303902779"
+		uidYNML = "3a97deec-9b75-42ec-b801-4a7d024c800a"
+		uidRUB  = "a92e2e25-a698-45cc-a781-167cf465257c"
+	)
+	f := tradeFake(t)
+	// Имитируем реальные особенности AccountType=7 («Цифровой счёт»):
+	// 1) Operations.GetPositions возвращает rpc error NotFound (50004);
+	// 2) В GetPortfolio у RUB000UTSTOM пустой CurrentPrice (0 ₽);
+	// 3) Сам ЦФА отсутствует в базовом Shares/Bonds/Etfs кэше и резолвится через GetInstrumentBy(UID).
+	f.GetPositionsFunc = func(_ context.Context, r *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+		if r.GetAccountId() == dfaAcc {
+			return nil, status.Error(codes.NotFound, "50004")
+		}
+		return &investapi.PositionsResponse{Money: []*investapi.MoneyValue{money("rub", 50000)}}, nil
+	}
+	f.GetPortfolioFunc = func(_ context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+		return &investapi.PortfolioResponse{
+			TotalAmountPortfolio: money("rub", 100700), // брокер не включил RUB с 0 ценой
+			Positions: []*investapi.PortfolioPosition{
+				{
+					InstrumentUid:  uidRUB,
+					Ticker:         "RUB000UTSTOM",
+					InstrumentType: "currency",
+					Quantity:       tinvest.FloatToQuotation(43716.63),
+					CurrentPrice:   &investapi.MoneyValue{},
+				},
+				{
+					InstrumentUid:  "a5c36a00-ed94-494f-9b45-250e44c3862d",
+					Ticker:         "NDM_VIS-PP-FIXPRCNT-12.26",
+					InstrumentType: "debt_dfa",
+					Quantity:       tinvest.FloatToQuotation(100),
+					CurrentPrice:   money("rub", 1007),
+				},
+			},
+		}, nil
+	}
+	f.GetInstrumentByFunc = func(_ context.Context, r *investapi.InstrumentRequest) (*investapi.InstrumentResponse, error) {
+		if r.GetId() != uidYNML {
+			return nil, status.Error(codes.NotFound, "50002")
+		}
+		return &investapi.InstrumentResponse{
+			Instrument: &investapi.Instrument{
+				Uid:               uidYNML,
+				Ticker:            "NDM_YNML-PP-FIXPRCNT-04.27",
+				ClassCode:         "DFA",
+				Name:              "Яндекс Финтех",
+				Lot:               1,
+				Currency:          "rub",
+				InstrumentType:    "debt_dfa",
+				MinPriceIncrement: tinvest.FloatToQuotation(0.01),
+			},
+		}, nil
+	}
+
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{
+		"ALLOWED_DFA_ACCOUNT_ID": dfaAcc,
+		"DFA_TRADING_ENABLED":    "true",
+		"DFA_ALLOW_SELL":         "false",
+		"DFA_WHITELIST":          uidYNML,
+		"DFA_MAX_ORDER_RUB":      "35000",
+		"DFA_COMMISSION_BPS":     "20",
+	})
+
+	// 1. GetPortfolio должен корректно оценить RUB000UTSTOM по 1.00 ₽ -> TotalRUB = 144416.63 ₽.
+	_, pfOut, err := h.GetPortfolio(context.Background(), nil, GetPortfolioIn{AccountID: dfaAcc})
+	if err != nil {
+		t.Fatalf("GetPortfolio on DFA account failed: %v", err)
+	}
+	if pfOut.TotalRUB < 144416.60 || pfOut.TotalRUB > 144416.66 {
+		t.Fatalf("GetPortfolio TotalRUB must include RUB000UTSTOM: got %.2f, want 144416.63", pfOut.TotalRUB)
+	}
+
+	// 2. GetPositions должен прозрачно отработать через фолбэк GetPortfolio+GetOrders без ошибки 50004.
+	_, posOut, err := h.GetPositions(context.Background(), nil, GetPositionsIn{AccountID: dfaAcc})
+	if err != nil {
+		t.Fatalf("GetPositions fallback on 50004 failed: %v", err)
+	}
+	if posOut.Money["rub"] < 43716.60 || len(posOut.Securities) != 1 {
+		t.Fatalf("unexpected fallback positions: %+v", posOut)
+	}
+
+	// 3. PostLimitOrder BUY на ЦФА должен резолвить инструмент через GetInstrumentBy, пройти checkDFA и отправить заявку!
+	_, ordOut, err := h.PostLimitOrder(context.Background(), nil, PostLimitOrderIn{
+		AccountID:    dfaAcc,
+		InstrumentID: uidYNML,
+		Lots:         10,
+		Price:        1020.00,
+		Direction:    "buy",
+	})
+	if err != nil {
+		t.Fatalf("PostLimitOrder on DFA account failed: %v", err)
+	}
+	if ordOut.Status != "EXECUTION_REPORT_STATUS_NEW" || ordOut.LotsRequested != 10 {
+		t.Fatalf("unexpected PostLimitOrder output: %+v", ordOut)
+	}
+}

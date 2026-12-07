@@ -33,6 +33,11 @@ INVEST_DADDY_URL="${INVEST_DADDY_URL:-http://192.168.30.104:18080}"
 CACHE_FILE="${PRECHECK_CACHE_FILE:-${HOME}/.cache/invest-daddy/last_signal.json}"
 
 BOT_NAME="${BOT_NAME:-moex-intraday-trader}"
+DFA_BOT_NAME="${DFA_BOT_NAME:-dfa-yield-sniper}"
+DFA_ACCOUNT_ID="${DFA_ACCOUNT_ID:-2303902779}"
+DFA_CACHE_FILE="${DFA_PRECHECK_CACHE_FILE:-${HOME}/.cache/invest-daddy/last_dfa_signal.json}"
+DFA_CRON="${DFA_CRON:-*/20 9-21 * * 1-5}"
+DFA_EVENING_SWEEP_CRON="${DFA_EVENING_SWEEP_CRON:-25 20 * * 1-5}"
 TIMEZONE="Europe/Moscow"
 # Main intraday scan: every 5 minutes across MOEX morning/main/evening hours (Mon-Fri MSK).
 # Outside open hours or when no signal fires, --precheck exits 1 -> skipped_precheck (0 tokens).
@@ -57,6 +62,21 @@ EOD_REPORT_PROMPT="Подведи краткий итог торгового д�
 1. Вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py portfolio, positions, orders и operations за сегодняшнюю дату (МСК).
 2. Проверь, что открытых интрадей-позиций ПО АКЦИЯМ (type=share) и зависших заявок нет (если осталась незакрытая акция — немедленно выполни fail-safe выход на вечерке по floor_to_tick(best_bid*0.9985) и выдели предупреждением! ВАЖНО: позицию фонда парковки кэша TMON@ / 498ec3ff-ef27-4729-9703-a5aac48d5789 НЕ продавать — она специально остаётся на ночь для начисления доходности денежного рынка!).
 3. Покажи запаркованный на ночь остаток в TMON@ и свободный RUB, посчитай число сделок по акциям, оборот, комиссии (0.04%/сторона на акции, 0% на TMON@) и чистый дневной PnL в ₽ и %. Выведи краткий отчёт в чат."
+
+DFA_PRECHECK_CMD="${PYTHON_BIN} ${SCRIPTS_DIR}/dfa_precheck.py --env-file ${ENV_FILE} --cache-file ${DFA_CACHE_FILE}"
+
+DFA_WAKE_PROMPT="Ты проснулся по триггеру доходности смарт-контрактов ЦФА (Атомайз) строго для счёта ${DFA_ACCOUNT_ID} («Цифровой счет»).
+1. Прочитай свежий кэш ${DFA_CACHE_FILE} и строго следуй регламенту ${SCRIPTS_DIR}/dfa_bot_prompt.md (и своему SOUL.md).
+2. Вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py scan-dfa и ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py --account-id ${DFA_ACCOUNT_ID} orders (ВСЕГДА передавай --account-id ${DFA_ACCOUNT_ID}!).
+3. ПРИОРИТЕТ №1 — DFA_DISTRESS_ALERT: если best_bid удерживаемой бумаги < 960 ₽, НЕ продавай позицию, проверь стакан и сразу выведи заметный алерт владельцу.
+4. ПРИОРИТЕТ №2 — DFA_STALE_ORDER: сними все указанные заявки через cancel-order --account-id ${DFA_ACCOUNT_ID} --order-id <ID> (особенно в окне >= 20:20 МСК перед ночной/утренней купонной отсечкой!). В night_cancel_window новые BUY не ставь.
+5. ПРИОРИТЕТ №3 — DFA_SNIPE_BUY и DFA_PASSIVE_BUY (только active_window=true, только direction=buy, строго Buy-to-Maturity — продажи ЗАПРЕЩЕНЫ!): проверь живой order-book <UID> --depth 5, убедись что цена не превышает max_passive_buy_price / max_snipe_buy_price и нет дубля активного ордера по этому UID, соблюдены лимиты <=25% на эмитента и <=20% на корзину BBB+, и выстави post-limit-order --account-id ${DFA_ACCOUNT_ID} --instrument <UID> --direction buy --lots <N> --price <P> --idempotency-key <UUID4>. Если шлюз ОИС Атомайз отклонит API-заявку для ручной ЭЦП — НЕ ретрай в цикле, а выведи готовую карточку параметров для владельца.
+6. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО трогать любые счета кроме ${DFA_ACCOUNT_ID} (в том числе 2306508045) или выводить секреты из .env. Ответь кратким отчётом по Цифровому счёту."
+
+DFA_EVENING_PROMPT="Вечерний контроль «Цифрового счёта» (${DFA_ACCOUNT_ID}, ЦФА Атомайз) в 20:25 МСК:
+1. Вызови ${PYTHON_BIN} ${SCRIPTS_DIR}/mcp_cli.py scan-dfa, --account-id ${DFA_ACCOUNT_ID} orders и --account-id ${DFA_ACCOUNT_ID} operations за сегодняшнюю дату.
+2. ОБЯЗАТЕЛЬНО сними любые оставшиеся активные лимитные заявки BUY (cancel-order --account-id ${DFA_ACCOUNT_ID}), чтобы ни одна «грязная» лимитка не осталась на ночь перед возможной купонной отсечкой!
+3. Выведи краткий вечерний дайджест по счёту ${DFA_ACCOUNT_ID}: оценка портфеля Total RUB, свободный кэш, удерживаемые выпуски ЦФА и ближайшие погашения/купоны, исполненные за день покупки и подтверждение отсутствия ночных висящих ордеров."
 
 require_python() {
   if [ ! -x "$PYTHON_BIN" ]; then
@@ -280,6 +300,120 @@ cmd_create_project_automation() {
     --json
 }
 
+cmd_test_dfa_cli() {
+  require_python
+  echo "=== dfa-check ==="
+  "$PYTHON_BIN" "${SCRIPTS_DIR}/mcp_cli.py" --env-file "$ENV_FILE" --url "$INVEST_DADDY_URL" dfa-check
+  echo "=== DFA portfolio (${DFA_ACCOUNT_ID}) ==="
+  "$PYTHON_BIN" "${SCRIPTS_DIR}/mcp_cli.py" --env-file "$ENV_FILE" --url "$INVEST_DADDY_URL" --account-id "$DFA_ACCOUNT_ID" portfolio
+  echo "=== DFA positions (${DFA_ACCOUNT_ID}) ==="
+  "$PYTHON_BIN" "${SCRIPTS_DIR}/mcp_cli.py" --env-file "$ENV_FILE" --url "$INVEST_DADDY_URL" --account-id "$DFA_ACCOUNT_ID" positions
+  echo "=== DFA orders (${DFA_ACCOUNT_ID}) ==="
+  "$PYTHON_BIN" "${SCRIPTS_DIR}/mcp_cli.py" --env-file "$ENV_FILE" --url "$INVEST_DADDY_URL" --account-id "$DFA_ACCOUNT_ID" orders
+}
+
+cmd_test_dfa_precheck() {
+  require_python
+  set +e
+  "$PYTHON_BIN" "${SCRIPTS_DIR}/dfa_precheck.py" --env-file "$ENV_FILE" --url "$INVEST_DADDY_URL" --cache-file "$DFA_CACHE_FILE"
+  local rc=$?
+  set -e
+  echo "dfa_precheck exit code: ${rc} (0=wake dfa-yield-sniper, 1=skip/0 tokens)"
+  if [ -f "$DFA_CACHE_FILE" ]; then
+    ls -la "$DFA_CACHE_FILE"
+  fi
+}
+
+cmd_offer_dfa_bot() {
+  "$ORCA_BIN" bot create --offer \
+    --name "$DFA_BOT_NAME" \
+    --agent antigravity \
+    --purpose "Управление смарт-контрактами ЦФА (ОИС Атомайз, Buy-to-Maturity + снайпер дисконтных заявок) строго на «Цифровом счёте» (2303902779) через invest-daddy DFA Yield Engine." \
+    --watches "Сигналы GET ${INVEST_DADDY_URL}/dfa/check каждые 20 минут (Пн-Пт МСК), стаканы грязных цен ЦФА из DFA_WHITELIST, лимиты эмитентов (<=25%) и корзины BBB+ (<=20%), купонные отсечки и погашения счёта 2303902779." \
+    --does "Выкупает дисконтные оферты Ask и собирает лесенку погашений пассивными лимитными BUY с расчётом чистой Net YTM после комиссии 0.20%; никогда не продаёт в рынок; снимает неисполненные BUY после 20:20 МСК перед купонными отсечками." \
+    --reports "Отчитывается в чате бота о покупках смарт-контрактов, расчётной чистой доходности к погашению, вечернем снятии заявок, погашениях/купонах и любых кредитных алертах." \
+    --json
+}
+
+cmd_install_dfa_soul() {
+  local target_dir="${1:-${HOME}/.orca/bots/${DFA_BOT_NAME}}"
+  if [ ! -d "$target_dir" ]; then
+    echo "ERROR: DFA Bot directory '${target_dir}' does not exist yet." >&2
+    echo "Hint: Click 'Create bot' on the '${DFA_BOT_NAME}' card in Orca first." >&2
+    exit 1
+  fi
+  cp "${SCRIPTS_DIR}/dfa_bot_prompt.md" "${target_dir}/SOUL.md"
+  chmod 600 "${target_dir}/SOUL.md"
+  echo "OK: Installed DFA SOUL.md to ${target_dir}/SOUL.md"
+}
+
+cmd_create_dfa_bot_automations() {
+  local bot_selector="${1:-$DFA_BOT_NAME}"
+  echo "Creating 20m DFA Yield Sniper loop on bot '${bot_selector}'..."
+  "$ORCA_BIN" automations create \
+    --name "DFA Yield Sniper Loop" \
+    --bot "$bot_selector" \
+    --trigger "$DFA_CRON" \
+    --timezone "$TIMEZONE" \
+    --agent antigravity \
+    --model gemini-4-hydrogen \
+    --effort medium \
+    --runs-in new \
+    --results-to chat \
+    --precheck "$DFA_PRECHECK_CMD" \
+    --precheck-timeout 25 \
+    --missed-run-grace-minutes 8 \
+    --prompt "$DFA_WAKE_PROMPT" \
+    --json
+
+  echo "Creating 20:25 MSK daily DFA night-cancel & digest automation on bot '${bot_selector}'..."
+  "$ORCA_BIN" automations create \
+    --name "DFA Evening Order Sweep & Digest" \
+    --bot "$bot_selector" \
+    --trigger "$DFA_EVENING_SWEEP_CRON" \
+    --timezone "$TIMEZONE" \
+    --agent antigravity \
+    --model gemini-4-hydrogen \
+    --effort low \
+    --runs-in new \
+    --results-to chat \
+    --missed-run-grace-minutes 15 \
+    --prompt "$DFA_EVENING_PROMPT" \
+    --json
+}
+
+cmd_create_dfa_project_automations() {
+  echo "Creating immediate 20m DFA Yield Sniper workspace automation..."
+  "$ORCA_BIN" automations create \
+    --name "DFA Yield Sniper Loop (2303902779)" \
+    --provider antigravity \
+    --workspace "path:${REPO_DIR}" \
+    --workspace-mode existing \
+    --fresh-session \
+    --extra-agent-args="--model gemini-4-hydrogen --effort medium" \
+    --trigger "$DFA_CRON" \
+    --timezone "$TIMEZONE" \
+    --precheck "$DFA_PRECHECK_CMD" \
+    --precheck-timeout 25 \
+    --missed-run-grace-minutes 8 \
+    --prompt "$DFA_WAKE_PROMPT" \
+    --json
+
+  echo "Creating 20:25 MSK DFA Evening Order Sweep & Digest workspace automation..."
+  "$ORCA_BIN" automations create \
+    --name "DFA Evening Order Sweep & Digest (2303902779)" \
+    --provider antigravity \
+    --workspace "path:${REPO_DIR}" \
+    --workspace-mode existing \
+    --fresh-session \
+    --extra-agent-args="--model gemini-4-hydrogen --effort low" \
+    --trigger "$DFA_EVENING_SWEEP_CRON" \
+    --timezone "$TIMEZONE" \
+    --missed-run-grace-minutes 15 \
+    --prompt "$DFA_EVENING_PROMPT" \
+    --json
+}
+
 cmd_print() {
   cat <<EOF
 Usage: $0 <command> [args]
@@ -292,6 +426,12 @@ Commands:
   install-soul [bot|--dir <path>]    Copy bot_prompt.md to bot's SOUL.md (auto-discovers or uses --dir)
   create-bot-automations [bot-name]  Attach 5m signal loop + 19:02 MSK EOD report to Orca Bot (gemini-4-hydrogen)
   create-project-automation          Create immediate workspace fallback automation (before bot is accepted)
+  test-dfa-cli                       Run read-only DFA smoke test via mcp_cli.py for account ${DFA_ACCOUNT_ID}
+  test-dfa-precheck                  Run dfa_precheck.py once and print exit code (0=wake, 1=skip)
+  offer-dfa-bot                      Propose Orca Bot card '${DFA_BOT_NAME}' via \`orca bot create --offer\`
+  install-dfa-soul [dir]             Copy dfa_bot_prompt.md to ${DFA_BOT_NAME}'s SOUL.md (0600)
+  create-dfa-bot-automations [bot]   Attach 20m DFA Yield Sniper loop + 20:25 MSK evening sweep to '${DFA_BOT_NAME}'
+  create-dfa-project-automations     Create immediate workspace DFA automations (while '${DFA_BOT_NAME}' bot is pending UI creation)
 
 Resolved paths:
   ORCA_BIN=${ORCA_BIN}
@@ -313,6 +453,12 @@ case "${1:-print}" in
   install-soul) shift; cmd_install_soul "$@" ;;
   create-bot-automations) cmd_create_bot_automations "${2:-$BOT_NAME}" ;;
   create-project-automation) cmd_create_project_automation ;;
+  test-dfa-cli) cmd_test_dfa_cli ;;
+  test-dfa-precheck) cmd_test_dfa_precheck ;;
+  offer-dfa-bot) cmd_offer_dfa_bot ;;
+  install-dfa-soul) cmd_install_dfa_soul "${2:-}" ;;
+  create-dfa-bot-automations) cmd_create_dfa_bot_automations "${2:-$DFA_BOT_NAME}" ;;
+  create-dfa-project-automations) cmd_create_dfa_project_automations ;;
   print|--help|-h) cmd_print ;;
   *)
     echo "Unknown command: $1" >&2
