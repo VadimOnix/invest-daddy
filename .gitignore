@@ -32,10 +32,10 @@ go.work.sum
 # portfolio + order contents — never commit).
 data/
 
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+
 # Editor/IDE
 # .idea/
 # .vscode/
-
-# Python bytecode
-__pycache__/
-*.py[cod]

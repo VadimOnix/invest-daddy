@@ -27,6 +27,7 @@ type Handlers struct {
 	CL    *tinvest.Clients
 	Cache *instruments.Cache
 	Risk  *risk.Engine
+	Bybit *BybitHandlers
 	Now   func() time.Time // опциональные часы для детерминированных тестов; nil -> time.Now
 
 	tradeOnce sync.Once

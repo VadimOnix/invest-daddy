@@ -29,11 +29,17 @@ func NewHTTPServer(cfg *config.Config, h *mcptools.Handlers) *http.Server {
 	}
 }
 
-// Handler собирает полный HTTP-хендлер: /mcp за auth-middleware.
+// Handler собирает полный HTTP-хендлер: /mcp, /signals/check, /dfa/check и
+// /bybit/signals/check за auth-middleware + /healthz без авторизации.
 func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "tinvest-mcp", Version: Version}, nil)
-	mcptools.RegisterRead(srv, h)
-	mcptools.RegisterTrade(srv, h)
+	if h != nil && h.CL != nil {
+		mcptools.RegisterRead(srv, h)
+		mcptools.RegisterTrade(srv, h)
+	}
+	if h != nil && h.Bybit != nil {
+		mcptools.RegisterBybit(srv, h.Bybit)
+	}
 
 	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
 		// Защита отключена осознанно: слушаем только 127.0.0.1, внешний периметр —
@@ -50,10 +56,11 @@ func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpProtected)
 	mux.Handle("/mcp/", mcpProtected)
-	// /signals/check и /dfa/check — закрыты тем же constant-time Bearer <MCP_SECRET>, что и /mcp
-	// (fail-closed: без валидного секрета — 401 до любых обращений к API брокера).
+	// /signals/check, /dfa/check и /bybit/signals/check — закрыты тем же constant-time
+	// Bearer <MCP_SECRET>, что и /mcp (fail-closed: без валидного секрета — 401).
 	mux.Handle("/signals/check", Auth(cfg.MCPSecret, signalsCheckHandler(cfg, h)))
 	mux.Handle("/dfa/check", Auth(cfg.MCPSecret, dfaCheckHandler(cfg, h)))
+	mux.Handle("/bybit/signals/check", Auth(cfg.MCPSecret, bybitSignalsCheckHandler(cfg, h)))
 	// /healthz — намеренно БЕЗ Auth: контейнерные healthcheck'и (Docker/Coolify)
 	// не имеют доступа к MCP_SECRET. Тело ответа не должно нести ничего из cfg.
 	mux.HandleFunc("/healthz", healthz)

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/VadimOnix/invest-daddy/internal/bybitapp"
 	"github.com/VadimOnix/invest-daddy/internal/config"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
 	"github.com/VadimOnix/invest-daddy/internal/mcptools"
@@ -42,34 +43,47 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	cl, err := tinvest.Dial(cfg.Endpoint, cfg.AppName)
-	if err != nil {
-		log.Fatalf("dial %s: %v", cfg.Endpoint, err)
-	}
-	defer cl.Conn.Close()
 
-	audit, err := risk.OpenAudit(cfg.AuditLogFile)
-	if err != nil {
-		log.Fatalf("audit: %v", err)
-	}
-	defer audit.Close()
+	h := &mcptools.Handlers{Cfg: cfg}
+	var audit *risk.Audit
 
-	counters, err := risk.NewCounterStore(filepath.Join(cfg.CacheDir, "counters.json"))
-	if err != nil {
-		log.Fatalf("counters: %v", err)
-	}
-	dfaCounters, err := risk.NewCounterStore(filepath.Join(cfg.CacheDir, "dfa_counters.json"))
-	if err != nil {
-		log.Fatalf("dfa_counters: %v", err)
-	}
-	riskEng := risk.NewEngine(cfg, counters, audit)
-	riskEng.AttachDFACounters(dfaCounters)
+	if cfg.TInvestEnabled {
+		cl, err := tinvest.Dial(cfg.Endpoint, cfg.AppName)
+		if err != nil {
+			log.Fatalf("dial %s: %v", cfg.Endpoint, err)
+		}
+		defer cl.Conn.Close()
 
-	h := &mcptools.Handlers{
-		Cfg:   cfg,
-		CL:    cl,
-		Cache: instruments.New(filepath.Join(cfg.CacheDir, "instruments.json"), 24*time.Hour, instruments.FetchAll(cl, cfg.ReadToken)),
-		Risk:  riskEng,
+		audit, err = risk.OpenAudit(cfg.AuditLogFile)
+		if err != nil {
+			log.Fatalf("audit: %v", err)
+		}
+		defer audit.Close()
+
+		counters, err := risk.NewCounterStore(filepath.Join(cfg.CacheDir, "counters.json"))
+		if err != nil {
+			log.Fatalf("counters: %v", err)
+		}
+		dfaCounters, err := risk.NewCounterStore(filepath.Join(cfg.CacheDir, "dfa_counters.json"))
+		if err != nil {
+			log.Fatalf("dfa_counters: %v", err)
+		}
+		riskEng := risk.NewEngine(cfg, counters, audit)
+		riskEng.AttachDFACounters(dfaCounters)
+
+		h.CL = cl
+		h.Cache = instruments.New(filepath.Join(cfg.CacheDir, "instruments.json"), 24*time.Hour, instruments.FetchAll(cl, cfg.ReadToken))
+		h.Risk = riskEng
+	}
+
+	var bybitRT *bybitapp.Runtime
+	if cfg.Bybit.Enabled {
+		bybitRT, err = bybitapp.New(&cfg.Bybit)
+		if err != nil {
+			log.Fatalf("bybit init: %v", err)
+		}
+		defer bybitRT.Close()
+		h.Bybit = bybitRT.Handlers
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -77,16 +91,26 @@ func main() {
 
 	var bgWG sync.WaitGroup
 
-	// Прогрев кэша инструментов в фоне с конечным таймаутом и отменой при SIGTERM.
-	bgWG.Add(1)
-	go func() {
-		defer bgWG.Done()
-		warmupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		if err := h.Cache.Ensure(warmupCtx); err != nil && ctx.Err() == nil {
-			log.Printf("instruments warmup: %v", err)
-		}
-	}()
+	if h.Cache != nil {
+		// Прогрев кэша инструментов T-Invest в фоне с конечным таймаутом и отменой при SIGTERM.
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			warmupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if err := h.Cache.Ensure(warmupCtx); err != nil && ctx.Err() == nil {
+				log.Printf("instruments warmup: %v", err)
+			}
+		}()
+	}
+
+	if bybitRT != nil {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			bybitRT.Warmup(ctx)
+		}()
+	}
 
 	// Ротация audit.jsonl внешним logrotate: SIGHUP переоткрывает файл по пути.
 	hupCh := make(chan os.Signal, 1)
@@ -95,6 +119,9 @@ func main() {
 	go func() {
 		defer bgWG.Done()
 		for range hupCh {
+			if audit == nil {
+				continue
+			}
 			if err := audit.Reopen(); err != nil {
 				log.Printf("audit reopen on SIGHUP failed: %v", err)
 			} else {
@@ -106,8 +133,8 @@ func main() {
 	httpSrv := server.NewHTTPServer(cfg, h)
 
 	// shutdownDone закрывается только ПОСЛЕ того, как httpSrv.Shutdown и
-	// активная торговая секция (WaitIdle) завершились — чтобы defer cl.Conn.Close()
-	// и defer audit.Close() никогда не оборвали PostLimitOrder посередине.
+	// активная торговая секция (WaitIdle) завершились — чтобы defer cl.Conn.Close(),
+	// defer audit.Close() и defer bybitRT.Close() никогда не оборвали ордер посередине.
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
@@ -122,8 +149,10 @@ func main() {
 		h.WaitIdle(shutdownCtx)
 	}()
 
-	log.Printf("tinvest-mcp %s listening on %s (sandbox=%v, mode=%s)",
-		server.Version, cfg.ListenAddr, cfg.Sandbox, cfg.Mode())
+	log.Printf("tinvest-mcp %s listening on %s (tinvest=%v sandbox=%v mode=%s dfa=%v | bybit=%v env=%s mode=%s)",
+		server.Version, cfg.ListenAddr,
+		cfg.TInvestEnabled, cfg.Sandbox, cfg.Mode(), cfg.DFATradingEnabled,
+		cfg.Bybit.Enabled, cfg.Bybit.Env, cfg.Bybit.Mode())
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

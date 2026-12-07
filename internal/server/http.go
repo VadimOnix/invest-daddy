@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/VadimOnix/invest-daddy/internal/config"
@@ -27,6 +26,14 @@ func signalsCheckHandler(cfg *config.Config, h *mcptools.Handlers) http.Handler 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+
+		if h == nil || h.CL == nil {
+			w.WriteHeader(http.StatusNotFound)
+			if r.Method != http.MethodHead {
+				_ = json.NewEncoder(w).Encode(signalsErrorBody{OK: false, Error: "tinvest plugin is not enabled"})
+			}
+			return
+		}
 
 		ctx, cancel := context.WithTimeout(r.Context(), signalsCheckTimeout)
 		defer cancel()
@@ -60,6 +67,14 @@ func dfaCheckHandler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 
+		if h == nil || h.CL == nil {
+			w.WriteHeader(http.StatusNotFound)
+			if r.Method != http.MethodHead {
+				_ = json.NewEncoder(w).Encode(signalsErrorBody{OK: false, Error: "tinvest plugin is not enabled"})
+			}
+			return
+		}
+
 		ctx, cancel := context.WithTimeout(r.Context(), signalsCheckTimeout)
 		defer cancel()
 
@@ -80,16 +95,4 @@ func dfaCheckHandler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(res)
 	})
-}
-
-func redactSecrets(msg string, cfg *config.Config) string {
-	if cfg == nil || msg == "" {
-		return msg
-	}
-	for _, s := range []string{cfg.MCPSecret, cfg.TokenRO, cfg.TokenTrade, cfg.TokenSandbox} {
-		if s != "" && strings.Contains(msg, s) {
-			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
-		}
-	}
-	return msg
 }

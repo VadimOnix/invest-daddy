@@ -1,0 +1,23 @@
+[Unit]
+Description=Invest-Daddy Bybit All-Weather Autonomous Strategy Runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tinvest
+Group=tinvest
+EnvironmentFile=/etc/tinvest-mcp.env
+ExecStart=/usr/local/bin/bybit-runner --loop 15m
+WorkingDirectory=/var/lib/tinvest-mcp
+StateDirectory=tinvest-mcp
+Restart=on-failure
+RestartSec=10
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/tinvest-mcp
+
+[Install]
+WantedBy=multi-user.target
