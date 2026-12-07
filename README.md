@@ -13,17 +13,26 @@ MCP-сервер для T-Invest API: чтение портфелей + лими
 `set -a; . .env; set +a`.
 
 MCP-эндпоинт: `http://127.0.0.1:8080/mcp`, заголовок `Authorization: Bearer $MCP_SECRET`.
+Быстрый zero-token гейт интрадей-сигналов: `GET /signals/check` (под тем же `Bearer $MCP_SECRET`), liveness-пробник без секретов: `GET /healthz`.
 
 ## Инструменты
 
-Чтение (RO-токен): `list_accounts`, `get_portfolio`, `get_positions`, `get_operations`,
+Чтение и аналитика (RO-токен): `list_accounts`, `get_portfolio`, `get_positions`, `get_operations`,
 `get_last_prices` (с `price_rub` для облигаций), `get_order_book` (биржевой стакан),
 `get_bond_details`, `search_instruments` (поиск по кэшу: `uid`, лотность, шаг цены,
-признак whitelist), `get_trading_status` (текущий режим, лимиты и остаток на день).
+признак whitelist), `get_trading_status` (текущий режим, лимиты, `cash_parking_uid` и остаток на день),
+`get_candles` (`1m`/`5m`/`15m`/`1h`/`1d` + сессионный `VWAP`, `EMA9/21/50`, `RSI14`, `ATR14`, `VolumeRatio`),
+`get_market_status` (фаза сессии MOEX по `Europe/Moscow`, окна входа/EOD и `NORMAL_TRADING`),
+`scan_intraday_signals` (полный скан `STOP_LOSS`, `TIME_STOP_EOD`, `TAKE_PROFIT`, `STALE_ORDER`, `TIME_STOP`, `BUY_CANDIDATE`, `CASH_PARK`).
 
 Торговля (`ALLOWED_TRADE_ACCOUNT_ID`): `post_limit_order`
 (только лимитные заявки; `lots` — лоты, не штуки; `idempotency_key` возвращается и
 переиспользуется при ретрае), `cancel_order`, `get_orders`, `get_order_state`.
+
+Автономный интрадей-контур для Orca Bot (`scripts/orca-bot/`):
+- `intraday_precheck.py` — двухступенчатый `--precheck` (`GET /signals/check` за 0 LLM-токенов + опциональный фильтр `BUY_CANDIDATE` через DeepSeek API с безусловным байпасом сигналов риска и `CASH_PARK`);
+- `mcp_cli.py` — автономный Streamable HTTP MCP CLI без внешних зависимостей;
+- `bot_prompt.md` и `orca_setup_commands.sh` — регламент (`SOUL.md`) и команды развёртывания Orca-бота.
 
 ## Риск-лимиты (серверные, обойти нельзя)
 
@@ -34,7 +43,9 @@ BUY-лимиток в стакане), `MAX_ORDERS_PER_DAY`, `MAX_TURNOVER_PER_D
 `INSTRUMENT_WHITELIST` (пусто = торговля запрещена), запрет шортов и маржи, только
 RUB-инструменты типов `share`/`bond`/`etf` (валютные пары `currency` доступны только на
 чтение; у бондов проверяется валюта расчётов, номинала и НКД), идемпотентные заявки,
-дневные счётчики переживают рестарт.
+дневные счётчики переживают рестарт. При заданном `CASH_PARKING_UID` (например БПИФ
+денежного рынка `TMON@`) свободный кэш может парковаться до `100%` портфеля без плеча
+(`CASH_PARKING_FEE_BPS`, `CASH_PARKING_BUFFER_RUB`), не смешиваясь с лимитом доли `MAX_POSITION_SHARE` для акций.
 Аудит: `AUDIT_LOG_FILE` (JSONL с `fsync` и символическими `protojson`-именами enum'ов).
 
 Kill switch: `touch $KILL_SWITCH_FILE` — торговля (включая `post_limit_order` и
