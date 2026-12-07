@@ -64,12 +64,14 @@ MSK_TZ = dt.timezone(dt.timedelta(hours=3))
 
 DEEPSEEK_SYSTEM_PROMPT = (
     "You are a strict MOEX intraday long-only equities trade filter (deposit ~50k RUB, "
+    "idle cash parked in TMON@ money-market ETF and auto-unparked on entry, "
     "limit orders only, Premium tariff 8 bps round-trip + spread, MTF VWAP/EMA21 Pullback). "
     "Evaluate BUY_CANDIDATE signals and decide whether it is worth waking the execution bot. "
     "Reject weak/noisy setups: spread_bps > 6.0, imbalance < -0.15, price <= vwap_session, "
     "rsi14 outside [35, 52], volume_ratio < 0.80, atr14_15m_pct (15m ATR14%) outside [0.15, 1.20], "
     "entry_window_open == false or minutes_to_main_close < 55 (main close 18:55 MSK), "
     "or insufficient remaining daily order/turnover budget for entry+exit. "
+    "Note: free_rub may be low when cash is parked in TMON@ (check effective_free_rub / unpark_lots). "
     "Respond ONLY with a JSON object: "
     '{"act": true|false, "confidence": 0.0-1.0, "ticker": "TICKER", "reason": "<=100 chars"}.'
 )
@@ -352,6 +354,9 @@ def compact_buy_context(payload: Dict[str, Any], buy_signals: List[Dict[str, Any
         "ema50",
         "rsi14",
         "volume_ratio",
+        "required_cash_rub",
+        "unpark_ticker",
+        "unpark_lots",
         "reason",
     )
     compact_signals = []
@@ -375,6 +380,9 @@ def compact_buy_context(payload: Dict[str, Any], buy_signals: List[Dict[str, Any
         "minutes_to_main_close": payload.get("minutes_to_main_close"),
         "orders_remaining_today": payload.get("orders_remaining_today"),
         "turnover_remaining_today_rub": payload.get("turnover_remaining_today_rub"),
+        "free_rub": payload.get("free_rub"),
+        "parked_cash_rub": payload.get("parked_cash_rub"),
+        "effective_free_rub": payload.get("effective_free_rub"),
         "signals": compact_signals,
     }
 

@@ -76,6 +76,13 @@ type Config struct {
 	SignalMaxDailyLossRUB      float64
 	SignalMaxConsecutiveLosses int
 
+	// Параметры автопарковки свободного кэша в фонд денежного рынка (например TMON@).
+	CashParkingUID          string
+	CashParkingBufferRUB    float64
+	CashParkingMinSweepRUB  float64
+	CashParkingMaxSpreadBps float64
+	CashParkingFeeBps       float64
+
 	CacheDir     string
 	AuditLogFile string
 	AppName      string
@@ -124,6 +131,34 @@ func Load(getenv func(string) string) (*Config, error) {
 		if s := strings.TrimSpace(item); s != "" {
 			c.Whitelist[s] = struct{}{}
 		}
+	}
+	c.CashParkingUID = strings.TrimSpace(getenv("CASH_PARKING_UID"))
+	if c.CashParkingUID != "" {
+		c.Whitelist[c.CashParkingUID] = struct{}{}
+	}
+	if c.CashParkingBufferRUB, err = parseFloat(get("CASH_PARKING_BUFFER_RUB", "200"), "CASH_PARKING_BUFFER_RUB"); err != nil {
+		return nil, err
+	}
+	if c.CashParkingMinSweepRUB, err = parseFloat(get("CASH_PARKING_MIN_SWEEP_RUB", "1000"), "CASH_PARKING_MIN_SWEEP_RUB"); err != nil {
+		return nil, err
+	}
+	if c.CashParkingMaxSpreadBps, err = parseFloat(get("CASH_PARKING_MAX_SPREAD_BPS", "3.0"), "CASH_PARKING_MAX_SPREAD_BPS"); err != nil {
+		return nil, err
+	}
+	if c.CashParkingFeeBps, err = parseFloat(get("CASH_PARKING_FEE_BPS", "0"), "CASH_PARKING_FEE_BPS"); err != nil {
+		return nil, err
+	}
+	if !(c.CashParkingBufferRUB >= 0 && c.CashParkingBufferRUB <= 500_000) {
+		return nil, fmt.Errorf("CASH_PARKING_BUFFER_RUB must be in [0, 500000], got %v", c.CashParkingBufferRUB)
+	}
+	if !(c.CashParkingMinSweepRUB >= 0 && c.CashParkingMinSweepRUB <= 5_000_000) {
+		return nil, fmt.Errorf("CASH_PARKING_MIN_SWEEP_RUB must be in [0, 5000000], got %v", c.CashParkingMinSweepRUB)
+	}
+	if !(c.CashParkingMaxSpreadBps > 0 && c.CashParkingMaxSpreadBps <= 100) {
+		return nil, fmt.Errorf("CASH_PARKING_MAX_SPREAD_BPS must be in (0, 100], got %v", c.CashParkingMaxSpreadBps)
+	}
+	if !(c.CashParkingFeeBps >= 0 && c.CashParkingFeeBps <= 500) {
+		return nil, fmt.Errorf("CASH_PARKING_FEE_BPS must be in [0, 500], got %v", c.CashParkingFeeBps)
 	}
 
 	if c.MaxOrderRUB, err = parseFloat(get("MAX_ORDER_RUB", "10000"), "MAX_ORDER_RUB"); err != nil {
@@ -472,6 +507,13 @@ func (c *Config) InWhitelist(idOrTicker string) bool {
 		}
 	}
 	return false
+}
+
+func (c *Config) IsCashParkingUID(uid string) bool {
+	if c == nil || c.CashParkingUID == "" {
+		return false
+	}
+	return strings.EqualFold(c.CashParkingUID, strings.TrimSpace(uid))
 }
 
 func (c *Config) Mode() string {

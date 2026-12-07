@@ -21,6 +21,7 @@ import (
 
 const testAccountID = "2306508045"
 const uidTTech = "87db07bc-0e02-4e29-90bb-05e8ef791d7b"
+const uidTMON = "498ec3ff-ef27-4729-9703-a5aac48d5789"
 
 func moneyVal(cur string, v float64) *investapi.MoneyValue {
 	q := tinvest.FloatToQuotation(v)
@@ -128,6 +129,7 @@ func newTestScanner(t *testing.T, f *tinvesttest.Fake, envOverrides map[string]s
 			// Две бумаги с одинаковым тикером "T" (AT&T USD + Т-Технологии RUB) — проверка защиты по UID!
 			{UID: "uid-att-usd", Ticker: "T", ClassCode: "SPBXM", Name: "AT&T", Currency: "usd", Type: "share", Lot: 1, MinPriceIncrement: 0.01},
 			{UID: uidTTech, Ticker: "T", ClassCode: "TQBR", Name: "Т-Технологии", Currency: "rub", Type: "share", Lot: 1, MinPriceIncrement: 0.2},
+			{UID: uidTMON, Ticker: "TMON@", ClassCode: "SPBRU", Name: "Денежный рынок", Currency: "rub", Type: "etf", Lot: 1, MinPriceIncrement: 0.01},
 		}, nil
 	})
 	audit, err := risk.OpenAudit(filepath.Join(dir, "audit.jsonl"))
@@ -726,5 +728,206 @@ func TestScannerCooldownOpsFailClosedEODBuyCancelAndRiskCap(t *testing.T) {
 	}
 	if len(resEOD.Signals) != 1 || resEOD.Signals[0].Type != SignalStaleOrder || resEOD.Signals[0].OrderID != "ord-buy-at-eod" {
 		t.Fatalf("expected immediate STALE_ORDER cancel for active BUY in EOD window, got: %+v", resEOD.Signals)
+	}
+}
+
+func TestScannerCashParkingSweepAndUnparkOnBuyCandidate(t *testing.T) {
+	now := mskDate(2026, 12, 7, 13, 30)
+
+	var freeRUB float64 = 50126
+	var parkedLots int64 = 0
+	var sberSetupActive bool = false
+	var ops []*investapi.OperationItem
+
+	flatCandles := func(base time.Time, step time.Duration, n int) []*investapi.HistoricCandle {
+		out := make([]*investapi.HistoricCandle, 0, n)
+		start := base.Add(-time.Duration(n) * step)
+		for i := 0; i < n; i++ {
+			// Падающая серия ниже VWAP -> BUY_CANDIDATE не возникает.
+			p := 285.0 - float64(i)*0.15
+			out = append(out, &investapi.HistoricCandle{
+				Time:       timestamppb.New(start.Add(time.Duration(i) * step).UTC()),
+				Open:       tinvest.FloatToQuotation(p + 0.05),
+				High:       tinvest.FloatToQuotation(p + 0.10),
+				Low:        tinvest.FloatToQuotation(p - 0.10),
+				Close:      tinvest.FloatToQuotation(p),
+				Volume:     1000,
+				IsComplete: true,
+			})
+		}
+		return out
+	}
+
+	f := &tinvesttest.Fake{
+		GetPortfolioFunc: func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+			var positions []*investapi.PortfolioPosition
+			tmonVal := float64(parkedLots) * 169.17
+			if parkedLots > 0 {
+				positions = append(positions, &investapi.PortfolioPosition{
+					InstrumentUid:        uidTMON,
+					InstrumentType:       "etf",
+					Quantity:             tinvest.FloatToQuotation(float64(parkedLots)),
+					CurrentPrice:         moneyVal("rub", 169.17),
+					AveragePositionPrice: moneyVal("rub", 169.18),
+				})
+			}
+			return &investapi.PortfolioResponse{
+				TotalAmountPortfolio:  moneyVal("rub", freeRUB+tmonVal),
+				TotalAmountCurrencies: moneyVal("rub", freeRUB),
+				TotalAmountEtf:        moneyVal("rub", tmonVal),
+				Positions:             positions,
+			}, nil
+		},
+		GetPositionsFunc: func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+			var secs []*investapi.PositionsSecurities
+			if parkedLots > 0 {
+				secs = append(secs, &investapi.PositionsSecurities{
+					InstrumentUid: uidTMON,
+					Balance:       parkedLots,
+				})
+			}
+			return &investapi.PositionsResponse{
+				Money:      []*investapi.MoneyValue{moneyVal("rub", freeRUB)},
+				Securities: secs,
+			}, nil
+		},
+		GetOrdersFunc: func(context.Context, *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
+			return &investapi.GetOrdersResponse{}, nil
+		},
+		GetOpsByCursorFunc: func(context.Context, *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error) {
+			return &investapi.GetOperationsByCursorResponse{Items: ops}, nil
+		},
+		GetTradingStatusesFunc: func(_ context.Context, r *investapi.GetTradingStatusesRequest) (*investapi.GetTradingStatusesResponse, error) {
+			out := make([]*investapi.GetTradingStatusResponse, 0, len(r.GetInstrumentId()))
+			for _, id := range r.GetInstrumentId() {
+				out = append(out, &investapi.GetTradingStatusResponse{
+					InstrumentUid:           id,
+					TradingStatus:           investapi.SecurityTradingStatus_SECURITY_TRADING_STATUS_NORMAL_TRADING,
+					ApiTradeAvailableFlag:   true,
+					LimitOrderAvailableFlag: true,
+				})
+			}
+			return &investapi.GetTradingStatusesResponse{TradingStatuses: out}, nil
+		},
+		GetCandlesFunc: func(_ context.Context, r *investapi.GetCandlesRequest) (*investapi.GetCandlesResponse, error) {
+			if !sberSetupActive {
+				if r.GetInterval() == investapi.CandleInterval_CANDLE_INTERVAL_15_MIN {
+					return &investapi.GetCandlesResponse{Candles: flatCandles(now, 15*time.Minute, 30)}, nil
+				}
+				return &investapi.GetCandlesResponse{Candles: flatCandles(now, 5*time.Minute, 60)}, nil
+			}
+			if r.GetInterval() == investapi.CandleInterval_CANDLE_INTERVAL_15_MIN {
+				return &investapi.GetCandlesResponse{Candles: buildUptrendCandles15m(now)}, nil
+			}
+			return &investapi.GetCandlesResponse{Candles: buildPullbackCandles5m(now)}, nil
+		},
+		GetOrderBookFunc: func(_ context.Context, r *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error) {
+			if r.GetInstrumentId() == uidTMON {
+				return &investapi.GetOrderBookResponse{
+					InstrumentUid: uidTMON,
+					Bids:          []*investapi.Order{{Price: tinvest.FloatToQuotation(169.17), Quantity: 20_000_000}},
+					Asks:          []*investapi.Order{{Price: tinvest.FloatToQuotation(169.18), Quantity: 20_000_000}},
+				}, nil
+			}
+			return &investapi.GetOrderBookResponse{
+				InstrumentUid: r.GetInstrumentId(),
+				Bids:          []*investapi.Order{{Price: tinvest.FloatToQuotation(280.15), Quantity: 5000}},
+				Asks:          []*investapi.Order{{Price: tinvest.FloatToQuotation(280.18), Quantity: 5000}},
+			}, nil
+		},
+	}
+
+	sc, _ := newTestScanner(t, f, map[string]string{
+		"INSTRUMENT_WHITELIST":       "SBER",
+		"CASH_PARKING_UID":           uidTMON,
+		"CASH_PARKING_BUFFER_RUB":    "200",
+		"CASH_PARKING_MIN_SWEEP_RUB": "1000",
+		"MAX_ORDERS_PER_DAY":         "32",
+		"MAX_TURNOVER_PER_DAY":       "300000",
+	})
+
+	// 1. Нет сетапов по SBER, на счёте 50 126 ₽ кэшем -> генерируется CASH_PARK на 295 лотов TMON@ по 169.18 ₽.
+	res1, err := sc.ScanAt(context.Background(), nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res1.Signals) != 1 || res1.Signals[0].Type != SignalCashPark {
+		t.Fatalf("expected 1 CASH_PARK signal, got: %+v", res1.Signals)
+	}
+	if res1.Signals[0].SuggestedLots != 295 || math.Abs(res1.Signals[0].SuggestedLimitPrice-169.18) > 1e-6 {
+		t.Fatalf("expected 295 lots @ 169.18, got %d @ %.4f", res1.Signals[0].SuggestedLots, res1.Signals[0].SuggestedLimitPrice)
+	}
+
+	// 2. Деньги запаркованы (295 лотов TMON@, FreeRUB = 217.90 ₽):
+	//    - OpenPositions обязан быть 0 (TMON@ НЕ считается открытой интрадей-позицией);
+	//    - в тишине сигналов нет (0 токенов);
+	//    - в EOD-окне 18:40 МСК TMON@ НЕ продаётся по TIME_STOP_EOD!
+	freeRUB = 217.90
+	parkedLots = 295
+	resParked, err := sc.ScanAt(context.Background(), nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resParked.OpenPositions != 0 || len(resParked.Signals) != 0 || resParked.ParkedCashLots != 295 {
+		t.Fatalf("expected 0 open_positions and 0 signals when parked, got open_pos=%d signals=%+v", resParked.OpenPositions, resParked.Signals)
+	}
+	resEODParked, err := sc.ScanAt(context.Background(), nil, mskDate(2026, 12, 7, 18, 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resEODParked.Signals) != 0 {
+		t.Fatalf("TMON@ must NEVER be flattened at EOD, got signals: %+v", resEODParked.Signals)
+	}
+
+	// 3. Появляется BUY_CANDIDATE по SBER при запаркованном кэше -> рассчитывается полный сайзинг и unpark_lots по TMON@.
+	sberSetupActive = true
+	resBuy, err := sc.ScanAt(context.Background(), nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resBuy.Signals) != 1 || resBuy.Signals[0].Type != SignalBuyCandidate {
+		t.Fatalf("expected BUY_CANDIDATE funded via TMON@ unpark, got: %+v", resBuy.Signals)
+	}
+	bs := resBuy.Signals[0]
+	if bs.UnparkUID != uidTMON || bs.UnparkLots < 60 || math.Abs(bs.UnparkLimitPrice-169.17) > 1e-6 {
+		t.Fatalf("expected TMON@ unpark instructions (~65+ lots @ 169.17), got uid=%q lots=%d price=%.2f", bs.UnparkUID, bs.UnparkLots, bs.UnparkLimitPrice)
+	}
+
+	// 4. Гистерезис: после 1 закрытой сделки по SBER сегодня освободилось 12 100 ₽ (1 слот):
+	//    в 15:00 МСК НЕ гоняем 1 слот обратно в TMON@, а в 18:10 МСК (после закрытия окна входов) — паркуем на ночь!
+	sberSetupActive = false
+	freeRUB = 12100
+	parkedLots = 225
+	ops = []*investapi.OperationItem{
+		{
+			InstrumentUid: "uid-sber",
+			Type:          investapi.OperationType_OPERATION_TYPE_BUY,
+			State:         investapi.OperationState_OPERATION_STATE_EXECUTED,
+			Quantity:      40,
+			Payment:       moneyVal("rub", -11200),
+			Date:          timestamppb.New(mskDate(2026, 12, 7, 12, 0).UTC()),
+		},
+		{
+			InstrumentUid: "uid-sber",
+			Type:          investapi.OperationType_OPERATION_TYPE_SELL,
+			State:         investapi.OperationState_OPERATION_STATE_EXECUTED,
+			Quantity:      40,
+			Payment:       moneyVal("rub", 11290),
+			Date:          timestamppb.New(mskDate(2026, 12, 7, 13, 0).UTC()),
+		},
+	}
+	resMiddaySlot, err := sc.ScanAt(context.Background(), nil, mskDate(2026, 12, 7, 15, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resMiddaySlot.Signals) != 0 {
+		t.Fatalf("expected 1 hot slot (12100 RUB) to stay in RUB during entry window after active trade, got: %+v", resMiddaySlot.Signals)
+	}
+	resAfter1800, err := sc.ScanAt(context.Background(), nil, mskDate(2026, 12, 7, 18, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resAfter1800.Signals) != 1 || resAfter1800.Signals[0].Type != SignalCashPark {
+		t.Fatalf("expected overnight CASH_PARK sweep after 18:00 MSK, got: %+v", resAfter1800.Signals)
 	}
 }

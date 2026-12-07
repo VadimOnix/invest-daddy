@@ -611,6 +611,105 @@ class TestHTTPIntegration(unittest.TestCase):
             else:
                 os.environ["http_proxy"] = old_lhp
 
+    def test_cash_park_bypasses_deepseek_while_parked_buy_uses_deepseek(self) -> None:
+        # 1. CASH_PARK is deterministic treasury management -> must wake bot directly without calling DeepSeek.
+        self.state["signals_payload"] = {
+            "ok": True,
+            "market_open": True,
+            "session_phase": "main",
+            "entry_window_open": True,
+            "eod_flatten_window": False,
+            "trading_allowed": True,
+            "daily_loss_halted": False,
+            "actionable": True,
+            "open_positions": 0,
+            "open_orders": 0,
+            "free_rub": 50126.0,
+            "parked_cash_rub": 0.0,
+            "effective_free_rub": 50126.0,
+            "orders_remaining_today": 32,
+            "turnover_remaining_today_rub": 300000.0,
+            "reasons": ["CASH_PARK:TMON@"],
+            "signals": [
+                {
+                    "type": "CASH_PARK",
+                    "direction": "buy",
+                    "urgency": "normal",
+                    "uid": "498ec3ff-ef27-4729-9703-a5aac48d5789",
+                    "ticker": "TMON@",
+                    "suggested_lots": 295,
+                    "suggested_limit_price": 169.18,
+                }
+            ],
+        }
+        ds_calls = []
+
+        def fake_ds(*args, **kwargs):
+            ds_calls.append(args)
+            return {"act": False, "confidence": 0.0, "ticker": "TMON@", "reason": "should not be called"}
+
+        settings = {
+            "base_url": self.base_url,
+            "mcp_secret": self.mcp_secret,
+            "deepseek_api_key": "sk-test-secret-key",
+            "deepseek_url": f"{self.base_url}/deepseek",
+            "deepseek_model": "deepseek-chat",
+            "deepseek_fail_open": True,
+            "fail_open_on_nas_error": False,
+            "nas_timeout": 5.0,
+            "deepseek_timeout": 5.0,
+            "cache_path": Path(self.tmpdir.name) / "cash_park_cache.json",
+        }
+        code, summary = precheck.run_precheck(settings, deepseek_caller=fake_ds)
+        self.assertEqual(code, 0)
+        self.assertIn("CASH_PARK", summary)
+        self.assertEqual(len(ds_calls), 0)
+
+        # 2. BUY_CANDIDATE when cash is parked in TMON@ (open_positions == 0) -> MUST pass through DeepSeek Stage 2.
+        self.state["signals_payload"] = {
+            "ok": True,
+            "market_open": True,
+            "session_phase": "main",
+            "entry_window_open": True,
+            "eod_flatten_window": False,
+            "trading_allowed": True,
+            "daily_loss_halted": False,
+            "actionable": True,
+            "open_positions": 0,
+            "open_orders": 0,
+            "free_rub": 217.90,
+            "parked_cash_rub": 49905.15,
+            "effective_free_rub": 50073.15,
+            "orders_remaining_today": 31,
+            "turnover_remaining_today_rub": 250091.90,
+            "reasons": ["BUY_CANDIDATE:SBER"],
+            "signals": [
+                {
+                    "type": "BUY_CANDIDATE",
+                    "direction": "buy",
+                    "urgency": "normal",
+                    "uid": "e6123145-9665-43e0-8413-cd61b8aa9b13",
+                    "ticker": "SBER",
+                    "suggested_lots": 42,
+                    "suggested_limit_price": 281.60,
+                    "required_cash_rub": 11831.93,
+                    "unpark_ticker": "TMON@",
+                    "unpark_lots": 69,
+                }
+            ],
+        }
+
+        def approve_ds(_url, _key, _model, ctx, _timeout):
+            ds_calls.append(ctx)
+            return {"act": True, "confidence": 0.85, "ticker": "SBER", "reason": "clean pullback"}
+
+        code2, summary2 = precheck.run_precheck(settings, deepseek_caller=approve_ds)
+        self.assertEqual(code2, 0)
+        self.assertIn("deepseek_approved", summary2)
+        self.assertEqual(len(ds_calls), 1)
+        self.assertAlmostEqual(ds_calls[0]["effective_free_rub"], 50073.15)
+        self.assertEqual(ds_calls[0]["signals"][0]["unpark_lots"], 69)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -747,6 +747,7 @@ type TradingStatusOut struct {
 	TradingAllowed            bool     `json:"trading_allowed"`
 	Reason                    string   `json:"reason,omitempty"`
 	AllowedAccountID          string   `json:"allowed_account_id,omitempty"`
+	CashParkingUID            string   `json:"cash_parking_uid,omitempty"`
 	Whitelist                 []string `json:"whitelist"`
 	MaxOrderRUB               float64  `json:"max_order_rub"`
 	MaxPositionShare          float64  `json:"max_position_share"`
@@ -783,6 +784,7 @@ func (h *Handlers) GetTradingStatus(_ context.Context, _ *mcp.CallToolRequest, _
 		TradingAllowed:            allowed,
 		Reason:                    reason,
 		AllowedAccountID:          h.Cfg.AllowedTradeAccountID,
+		CashParkingUID:            h.Cfg.CashParkingUID,
 		Whitelist:                 wl,
 		MaxOrderRUB:               h.Cfg.MaxOrderRUB,
 		MaxPositionShare:          h.Cfg.MaxPositionShare,

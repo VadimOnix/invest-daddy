@@ -544,3 +544,88 @@ func TestBondTickSizeInPercentOfNominalAndSubNanoPriceAndCurrencyType(t *testing
 		t.Fatalf("negative existing position must be clamped to 0 for buy share check, got %v", err)
 	}
 }
+
+func TestCashParkingInstrumentRules(t *testing.T) {
+	const uidTMON = "498ec3ff-ef27-4729-9703-a5aac48d5789"
+	cfg := testConfig(t)
+	cfg.AllowedTradeAccountID = "2306508045"
+	cfg.MaxOrderRUB = 15000
+	cfg.MaxPositionShare = 0.25
+	cfg.MaxOrdersPerDay = 32
+	cfg.MaxTurnoverPerDay = 300000
+	cfg.CommissionBps = 4
+	cfg.CashParkingUID = uidTMON
+	cfg.CashParkingFeeBps = 0
+	cfg.Whitelist[uidTMON] = struct{}{}
+
+	tmon := instruments.Instrument{
+		UID:               uidTMON,
+		Ticker:            "TMON@",
+		Currency:          "rub",
+		Type:              "etf",
+		Lot:               1,
+		MinPriceIncrement: 0.01,
+	}
+	sber := instruments.Instrument{
+		UID:               "uid-sber",
+		Ticker:            "SBER",
+		Currency:          "rub",
+		Type:              "share",
+		Lot:               1,
+		MinPriceIncrement: 0.01,
+	}
+
+	eng := testEngine(t, cfg)
+	sn := Snapshot{
+		TotalRUB:         50126,
+		FreeRUB:          50126,
+		PositionValueRUB: map[string]float64{},
+		PositionLots:     map[string]int64{},
+	}
+
+	// 1. Покупка TMON@ на 99.6% счёта (295 лотов * 169.18 = 49908.10 ₽ > MaxOrderRUB=15000 и > MaxPositionShare=0.25) проходит.
+	res, err := eng.CheckOrder(OrderIntent{
+		AccountID:    "2306508045",
+		InstrumentID: uidTMON,
+		Lots:         295,
+		Price:        169.18,
+		Direction:    "buy",
+	}, tmon, sn)
+	if err != nil {
+		t.Fatalf("expected full-account TMON@ cash park to pass, got %v", err)
+	}
+	_ = res.Release()
+
+	// 2. Плечо (сумма > FreeRUB) на TMON@ по-прежнему строго запрещено.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID:    "2306508045",
+		InstrumentID: uidTMON,
+		Lots:         300, // 300 * 169.18 = 50754 > 50126
+		Price:        169.18,
+		Direction:    "buy",
+	}, tmon, sn); !errors.Is(err, ErrInsufficientCash) {
+		t.Fatalf("expected ErrInsufficientCash for TMON@ order above FreeRUB, got %v", err)
+	}
+
+	// 3. Шорт на TMON@ строго запрещён.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID:    "2306508045",
+		InstrumentID: uidTMON,
+		Lots:         1,
+		Price:        169.17,
+		Direction:    "sell",
+	}, tmon, sn); !errors.Is(err, ErrShortForbidden) {
+		t.Fatalf("expected ErrShortForbidden for TMON@ sell without lots, got %v", err)
+	}
+
+	// 4. Обычные акции по-прежнему жёстко ограничены MaxOrderRUB=15000 и MaxPositionShare=0.25.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID:    "2306508045",
+		InstrumentID: "uid-sber",
+		Lots:         60, // 60 * 280 = 16800 > 15000
+		Price:        280.00,
+		Direction:    "buy",
+	}, sber, sn); !errors.Is(err, ErrOrderTooBig) {
+		t.Fatalf("expected normal equity to remain capped by MaxOrderRUB, got %v", err)
+	}
+}

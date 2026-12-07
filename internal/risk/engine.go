@@ -265,15 +265,26 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 	if !(sum > 0) || math.IsInf(sum, 0) {
 		return 0, fmt.Errorf("%w: order sum is not a positive finite number (%v)", ErrInvalidOrder, sum)
 	}
-	if !(sum <= e.cfg.MaxOrderRUB) || math.IsInf(e.cfg.MaxOrderRUB, 0) {
-		return 0, fmt.Errorf("%w: %.2f > %.2f", ErrOrderTooBig, sum, e.cfg.MaxOrderRUB)
+	isCashParking := e.cfg.IsCashParkingUID(inst.UID)
+	maxOrder := e.cfg.MaxOrderRUB
+	if isCashParking && snap.TotalRUB > 0 && !math.IsInf(snap.TotalRUB, 0) {
+		if capFromTotal := snap.TotalRUB * 1.05; capFromTotal > maxOrder {
+			maxOrder = capFromTotal
+		}
+	}
+	if !(sum <= maxOrder) || math.IsInf(maxOrder, 0) {
+		return 0, fmt.Errorf("%w: %.2f > %.2f", ErrOrderTooBig, sum, maxOrder)
 	}
 
 	if in.Direction == "buy" {
-		if !(e.cfg.CommissionBps >= 0) || math.IsInf(e.cfg.CommissionBps, 0) {
-			return 0, fmt.Errorf("%w: invalid commission_bps %v", ErrInvalidOrder, e.cfg.CommissionBps)
+		feeBps := e.cfg.CommissionBps
+		if isCashParking {
+			feeBps = e.cfg.CashParkingFeeBps
 		}
-		feeRate := e.cfg.CommissionBps / 10_000
+		if !(feeBps >= 0) || math.IsInf(feeBps, 0) {
+			return 0, fmt.Errorf("%w: invalid commission_bps %v", ErrInvalidOrder, feeBps)
+		}
+		feeRate := feeBps / 10_000
 		requiredCash := sum * (1 + feeRate)
 		if !(requiredCash > 0) || math.IsInf(requiredCash, 0) || !(snap.FreeRUB >= requiredCash) {
 			return 0, fmt.Errorf("%w: free %.2f < %.2f (order %.2f + commission %.2f%%)", ErrInsufficientCash, snap.FreeRUB, requiredCash, sum, feeRate*100)
@@ -289,9 +300,15 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 		if existingVal < 0 {
 			existingVal = 0 // короткая позиция не должна уменьшать расчётную долю новой покупки
 		}
+		maxShare := e.cfg.MaxPositionShare
+		if isCashParking {
+			// Инструмент парковки денежного рынка (TMON@) может занимать до 100% портфеля;
+			// запрет плеча гарантирован проверкой snap.FreeRUB >= requiredCash выше.
+			maxShare = 1.02
+		}
 		share := (existingVal + sum) / total
-		if !(share <= e.cfg.MaxPositionShare) || math.IsInf(share, 0) {
-			return 0, fmt.Errorf("%w: %.4f > %.4f", ErrPositionShare, share, e.cfg.MaxPositionShare)
+		if !(share <= maxShare) || math.IsInf(share, 0) {
+			return 0, fmt.Errorf("%w: %.4f > %.4f", ErrPositionShare, share, maxShare)
 		}
 	}
 	return sum, nil

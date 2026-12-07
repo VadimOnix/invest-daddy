@@ -28,6 +28,7 @@ const (
 	SignalTimeStop     = "TIME_STOP"
 	SignalStaleOrder   = "STALE_ORDER"
 	SignalBuyCandidate = "BUY_CANDIDATE"
+	SignalCashPark     = "CASH_PARK"
 
 	maxScanConcurrency = 4
 	hardEODOffsetMin   = 7 // за 7 минут до закрытия основной сессии (18:48 при закрытии в 18:55) — жёсткий лимит -15 bps
@@ -63,6 +64,11 @@ type Signal struct {
 	ATR1415mPct         float64 `json:"atr14_15m_pct"`
 	ATR145mPct          float64 `json:"atr14_5m_pct"`
 	VolumeRatio         float64 `json:"volume_ratio"`
+	RequiredCashRUB     float64 `json:"required_cash_rub,omitempty"`
+	UnparkUID           string  `json:"unpark_uid,omitempty"`
+	UnparkTicker        string  `json:"unpark_ticker,omitempty"`
+	UnparkLots          int64   `json:"unpark_lots,omitempty"`
+	UnparkLimitPrice    float64 `json:"unpark_limit_price,omitempty"`
 	Reason              string  `json:"reason"`
 }
 
@@ -102,6 +108,9 @@ type CheckResponse struct {
 	DailyLossHalted           bool     `json:"daily_loss_halted"`
 	DailyPnLRUB               float64  `json:"daily_pnl_rub"`
 	FreeRUB                   float64  `json:"free_rub"`
+	ParkedCashRUB             float64  `json:"parked_cash_rub,omitempty"`
+	ParkedCashLots            int64    `json:"parked_cash_lots,omitempty"`
+	EffectiveFreeRUB          float64  `json:"effective_free_rub,omitempty"`
 	Actionable                bool     `json:"actionable"`
 	Reasons                   []string `json:"reasons"`
 	OpenPositions             int      `json:"open_positions"`
@@ -169,9 +178,16 @@ type accountState struct {
 	freeRUB             float64
 	openPositionsVal    float64
 	positions           map[string]heldPosition
+	parkedValueRUB      float64
+	parkedAvailLots     int64
+	parkedTotalLots     int64
+	parkedLotSize       int64
+	parkedPrice         float64
 	orders              []activeOrd
 	buyExposureByUID    map[string]float64
 	activeBuysCount     int
+	activeParkingBuys   int
+	activeParkingSells  int
 	activeBuysByUID     map[string]int
 	activeSellsByUID    map[string]int
 	firstSellOrdByUID   map[string]string
@@ -180,8 +196,18 @@ type accountState struct {
 	unrealizedPnLRUB    float64
 	dailyPnLRUB         float64
 	consecutiveLosses   int
+	equityTradesToday   int
 	dailyLossHalted     bool
 	opsStatsUnavailable bool
+}
+
+type cashParkingQuote struct {
+	Inst        instruments.Instrument
+	Status      InstrumentStatus
+	OrderBook   OrderBookMetrics
+	Step        float64
+	Valid       bool
+	TradableNow bool
 }
 
 func sanitizeFloat(v float64) float64 {
@@ -244,6 +270,7 @@ func (s *Scanner) ScanAt(ctx context.Context, ids []string, now time.Time) (Scan
 	}
 
 	entryWindowEffective := sess.EntryWindowOpen && !acc.dailyLossHalted && !acc.opsStatsUnavailable
+	approxParkedLiquid := float64(acc.parkedAvailLots) * float64(acc.parkedLotSize) * acc.parkedPrice
 
 	out := ScanResult{
 		CheckResponse: CheckResponse{
@@ -261,6 +288,9 @@ func (s *Scanner) ScanAt(ctx context.Context, ids []string, now time.Time) (Scan
 			DailyLossHalted:           acc.dailyLossHalted,
 			DailyPnLRUB:               sanitizeFloat(math.Round(acc.dailyPnLRUB*100) / 100),
 			FreeRUB:                   sanitizeFloat(math.Round(acc.freeRUB*100) / 100),
+			ParkedCashRUB:             sanitizeFloat(math.Round(acc.parkedValueRUB*100) / 100),
+			ParkedCashLots:            acc.parkedAvailLots,
+			EffectiveFreeRUB:          sanitizeFloat(math.Round((acc.freeRUB+approxParkedLiquid)*100) / 100),
 			Reasons:                   []string{},
 			OpenPositions:             len(acc.positions),
 			OpenOrders:                len(acc.orders),
@@ -293,6 +323,19 @@ func (s *Scanner) ScanAt(ctx context.Context, ids []string, now time.Time) (Scan
 		return out, nil
 	}
 
+	parkQuote := s.loadCashParkingQuote(roCtx)
+	var unparkableRUB, unparkUnitBid float64
+	if parkQuote.Valid && parkQuote.TradableNow && parkQuote.OrderBook.BestBid > 0 && acc.parkedAvailLots > 0 && parkQuote.Inst.Lot > 0 {
+		unparkUnitBid = QuantizePriceFloor(parkQuote.OrderBook.BestBid, parkQuote.Step)
+		parkFeeRate := math.Max(0, s.Cfg.CashParkingFeeBps) / 10_000.0
+		if unparkUnitBid > 0 && parkFeeRate < 1.0 {
+			unparkableRUB = float64(acc.parkedAvailLots) * float64(parkQuote.Inst.Lot) * unparkUnitBid * (1.0 - parkFeeRate) * 0.999
+		}
+	}
+	if parkQuote.Valid {
+		out.EffectiveFreeRUB = sanitizeFloat(math.Round((acc.freeRUB+unparkableRUB)*100) / 100)
+	}
+
 	// Параллельная загрузка 5m/15m свечей и стакана с ограничением параллелизма.
 	type perInstResult struct {
 		snap    TickerSnapshot
@@ -313,7 +356,7 @@ func (s *Scanner) ScanAt(ctx context.Context, ids []string, now time.Time) (Scan
 				results[i].err = ctx.Err()
 				return
 			}
-			snap, sigs, e := s.evaluateInstrument(roCtx, in, statusByUID[in.UID], sess, acc, ordersRem, turnoverRem, now)
+			snap, sigs, e := s.evaluateInstrument(roCtx, in, statusByUID[in.UID], sess, acc, parkQuote, unparkableRUB, unparkUnitBid, ordersRem, turnoverRem, now)
 			results[i] = perInstResult{snap: snap, signals: sigs, err: e}
 		}(idx, inst)
 	}
@@ -333,6 +376,12 @@ func (s *Scanner) ScanAt(ctx context.Context, ids []string, now time.Time) (Scan
 		instByUID[insts[i].UID] = insts[i]
 		allSignals = append(allSignals, r.signals...)
 	}
+	if parkQuote.Inst.UID != "" {
+		instByUID[parkQuote.Inst.UID] = parkQuote.Inst
+		if parkQuote.Valid {
+			bookByUID[parkQuote.Inst.UID] = parkQuote.OrderBook
+		}
+	}
 
 	// Проверка зависших/недопустимых активных заявок (STALE_ORDER: BUY >= 180s, дрейф > 15 bps, EOD/evening или halt; SELL >= 60s).
 	for _, ord := range acc.orders {
@@ -347,6 +396,15 @@ func (s *Scanner) ScanAt(ctx context.Context, ids []string, now time.Time) (Scan
 		ind5 := ind5ByUID[ord.uid]
 		if sig, stale := s.checkStaleOrder(ord, inst, ob, ind5, sess, acc.dailyLossHalted, now); stale {
 			allSignals = append(allSignals, sig)
+		}
+	}
+
+	// Автопарковка свободного кэша в фонд денежного рынка (CASH_PARK), если на этом тике
+	// нет ни сигналов выхода/отмены, ни кандидатов BUY_CANDIDATE.
+	if len(allSignals) == 0 && s.Cfg.CashParkingUID != "" &&
+		(len(ids) == 0 || matchesRequestedIDs(parkQuote.Inst, s.Cfg.CashParkingUID, ids)) {
+		if parkSig, ok := s.evaluateCashParking(sess, acc, parkQuote, tradingAllowed, ordersRem, turnoverRem); ok {
+			allSignals = append(allSignals, parkSig)
 		}
 	}
 
@@ -420,18 +478,21 @@ func (s *Scanner) resolveTargets(ids []string, acc accountState) ([]instruments.
 		}
 	} else {
 		for item := range s.Cfg.Whitelist {
-			if inst, ok := s.Cache.Resolve(item); ok {
+			if inst, ok := s.Cache.Resolve(item); ok && !s.Cfg.IsCashParkingUID(inst.UID) {
 				addInst(inst)
 			}
 		}
-		// Обязательно включаем любые уже открытые позиции и активные заявки счёта,
-		// чтобы сигнал выхода/отмены никогда не потерялся.
+		// Обязательно включаем любые уже открытые интрадей-позиции и активные заявки счёта
+		// (кроме фонда парковки кэша, который обрабатывается отдельно), чтобы сигнал выхода/отмены никогда не потерялся.
 		for uid := range acc.positions {
-			if inst, ok := s.Cache.Resolve(uid); ok {
+			if inst, ok := s.Cache.Resolve(uid); ok && !s.Cfg.IsCashParkingUID(inst.UID) {
 				addInst(inst)
 			}
 		}
 		for _, ord := range acc.orders {
+			if s.Cfg.IsCashParkingUID(ord.uid) {
+				continue
+			}
 			if inst, ok := s.Cache.Resolve(ord.uid); ok {
 				addInst(inst)
 			}
@@ -531,6 +592,14 @@ func (s *Scanner) loadAccountState(roCtx context.Context, now time.Time) (accoun
 		if totalLots <= 0 {
 			continue
 		}
+		if s.Cfg.IsCashParkingUID(uid) {
+			st.parkedValueRUB += val
+			st.parkedAvailLots += availLots
+			st.parkedTotalLots += totalLots
+			st.parkedLotSize = lot
+			st.parkedPrice = cur
+			continue
+		}
 		avg := tinvest.MoneyToFloat(p.GetAveragePositionPrice())
 		hp := heldPosition{
 			uid:          uid,
@@ -604,6 +673,16 @@ func (s *Scanner) loadAccountState(roCtx context.Context, now time.Time) (accoun
 			orderDate: oTime,
 		}
 		st.orders = append(st.orders, ao)
+		if s.Cfg.IsCashParkingUID(ao.uid) {
+			if dir == "buy" {
+				st.activeParkingBuys++
+				st.activeBuysByUID[ao.uid]++
+			} else {
+				st.activeParkingSells++
+				st.activeSellsByUID[ao.uid]++
+			}
+			continue
+		}
 		if dir == "buy" {
 			st.activeBuysCount++
 			st.activeBuysByUID[ao.uid]++
@@ -638,9 +717,16 @@ func (s *Scanner) loadAccountState(roCtx context.Context, now time.Time) (accoun
 				orderDate: eo.CreatedAt,
 			})
 			if eo.Direction == "buy" {
-				st.activeBuysCount++
+				if s.Cfg.IsCashParkingUID(eo.UID) {
+					st.activeParkingBuys++
+				} else {
+					st.activeBuysCount++
+				}
 				st.activeBuysByUID[eo.UID]++
 			} else {
+				if s.Cfg.IsCashParkingUID(eo.UID) {
+					st.activeParkingSells++
+				}
 				st.activeSellsByUID[eo.UID]++
 			}
 		}
@@ -725,6 +811,9 @@ func (s *Scanner) populateIntradayOperationsStats(roCtx context.Context, accID s
 
 	for _, op := range items {
 		uid := op.GetInstrumentUid()
+		if uid != "" && s.Cfg.IsCashParkingUID(uid) {
+			continue
+		}
 		pay := tinvest.MoneyToFloat(op.GetPayment())
 		var opTime time.Time
 		if op.GetDate() != nil {
@@ -757,6 +846,7 @@ func (s *Scanner) populateIntradayOperationsStats(roCtx context.Context, accID s
 			if q <= 0 || pay <= 0 {
 				continue
 			}
+			st.equityTradesToday++
 			if !opTime.IsZero() && opTime.After(st.lastSellAtByUID[uid]) {
 				st.lastSellAtByUID[uid] = opTime
 			}
@@ -801,6 +891,9 @@ func (s *Scanner) evaluateInstrument(
 	st InstrumentStatus,
 	sess SessionInfo,
 	acc accountState,
+	parkQuote cashParkingQuote,
+	unparkableRUB float64,
+	unparkUnitBid float64,
 	ordersRem int,
 	turnoverRem float64,
 	now time.Time,
@@ -816,6 +909,17 @@ func (s *Scanner) evaluateInstrument(
 		ActiveBuyOrders:  acc.activeBuysByUID[inst.UID],
 		ActiveSellOrders: acc.activeSellsByUID[inst.UID],
 		FilterNotes:      []string{},
+	}
+	if s.Cfg.IsCashParkingUID(inst.UID) {
+		snap.PositionLots = acc.parkedTotalLots
+		if parkQuote.Valid {
+			snap.OrderBook = parkQuote.OrderBook
+			snap.LastPrice = sanitizeFloat(parkQuote.OrderBook.MidPrice)
+		} else if acc.parkedPrice > 0 {
+			snap.LastPrice = sanitizeFloat(acc.parkedPrice)
+		}
+		snap.FilterNotes = []string{"cash_parking_instrument"}
+		return snap, nil, nil
 	}
 
 	candles5m, ind5m, err := FetchCandles(roCtx, s.CL.MarketData, inst, "5m", 60, now)
@@ -1071,8 +1175,8 @@ func (s *Scanner) evaluateInstrument(
 	}
 
 	// Расчёт безопасного сайзинга (с запасом до MAX_POSITION_SHARE, MAX_ORDER_RUB на выходе по TP и резервом дневного оборота).
-	var suggestedLots int64
-	var entryPrice, stopPrice, tpPrice float64
+	var suggestedLots, unparkLots int64
+	var entryPrice, stopPrice, tpPrice, requiredCashRUB float64
 	if len(notes) == 0 && ob.Valid && inst.Lot > 0 {
 		askCeil := QuantizePriceCeil(ob.BestAsk, step)
 		entryPrice = askCeil
@@ -1088,9 +1192,10 @@ func (s *Scanner) evaluateInstrument(
 		} else {
 			maxOrderForTPExit := s.Cfg.MaxOrderRUB / (1.0 + tpBps/10_000.0 + 0.02)
 			budgetCap := maxOrderForTPExit
+			feeRate := s.Cfg.CommissionBps / 10_000.0
 			if s.Cfg.AllowedTradeAccountID != "" {
-				feeRate := s.Cfg.CommissionBps / 10_000.0
-				cashCap := acc.freeRUB / (1.0 + feeRate)
+				liquidCash := acc.freeRUB + unparkableRUB
+				cashCap := liquidCash / (1.0 + feeRate)
 				if cashCap < budgetCap {
 					budgetCap = cashCap
 				}
@@ -1111,8 +1216,16 @@ func (s *Scanner) evaluateInstrument(
 					}
 				}
 			}
-			// Резерв дневного оборота: после покупки должно хватить на её продажу + перестановку и закрытие уже открытых позиций.
-			if availForNew := (turnoverRem - 1.5*acc.openPositionsVal) / 2.5; availForNew < budgetCap {
+			// Резерв дневного оборота: после покупки должно хватить на её продажу + перестановку,
+			// закрытие уже открытых позиций и (при нехватке FreeRUB) предварительную продажу TMON@.
+			remAfterOpen := turnoverRem - 1.5*acc.openPositionsVal
+			availForNew := remAfterOpen / 2.5
+			if s.Cfg.AllowedTradeAccountID != "" && budgetCap*(1.0+feeRate) > acc.freeRUB {
+				if availWithUnpark := (remAfterOpen + acc.freeRUB) / (3.5 + feeRate); availWithUnpark < availForNew {
+					availForNew = availWithUnpark
+				}
+			}
+			if availForNew < budgetCap {
 				budgetCap = availForNew
 			}
 
@@ -1121,6 +1234,7 @@ func (s *Scanner) evaluateInstrument(
 				notes = append(notes, "lot_cost_exceeds_safe_budget_or_turnover_reserve")
 			} else {
 				targetNotional := float64(suggestedLots) * lotCost
+				requiredCashRUB = targetNotional * (1.0 + feeRate)
 				if s.Cfg.SignalMinOrderRUB > 0 && targetNotional < s.Cfg.SignalMinOrderRUB {
 					notes = append(notes, fmt.Sprintf("order_below_min_notional:%.0f<%.0f", targetNotional, s.Cfg.SignalMinOrderRUB))
 				} else {
@@ -1130,6 +1244,34 @@ func (s *Scanner) evaluateInstrument(
 					}
 					if s.Cfg.SignalMinDepthMult > 0 && askDepthRUB < s.Cfg.SignalMinDepthMult*targetNotional {
 						notes = append(notes, fmt.Sprintf("insufficient_ask_depth:%.0f<%.0f", askDepthRUB, s.Cfg.SignalMinDepthMult*targetNotional))
+					} else if s.Cfg.AllowedTradeAccountID != "" && requiredCashRUB > acc.freeRUB {
+						if ordersRem <= 2*len(acc.positions)+3 {
+							notes = append(notes, "orders_reserved_for_exits")
+						} else if !(parkQuote.Valid && parkQuote.TradableNow && unparkUnitBid > 0 && acc.parkedAvailLots > 0 && parkQuote.Inst.Lot > 0) {
+							notes = append(notes, "insufficient_unparkable_cash")
+						} else {
+							parkFeeRate := math.Max(0, s.Cfg.CashParkingFeeBps) / 10_000.0
+							lotProceeds := float64(parkQuote.Inst.Lot) * unparkUnitBid * (1.0 - parkFeeRate)
+							if lotProceeds <= 0 {
+								notes = append(notes, "insufficient_unparkable_cash")
+							} else {
+								uLots := int64(math.Ceil(((requiredCashRUB + 25.0) - acc.freeRUB) / lotProceeds))
+								if uLots < 1 {
+									uLots = 1
+								}
+								if uLots > acc.parkedAvailLots {
+									minLots := int64(math.Ceil((requiredCashRUB - acc.freeRUB) / lotProceeds))
+									if minLots <= acc.parkedAvailLots {
+										uLots = acc.parkedAvailLots
+									} else {
+										notes = append(notes, "insufficient_unparkable_cash")
+									}
+								}
+								if len(notes) == 0 {
+									unparkLots = uLots
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1145,7 +1287,7 @@ func (s *Scanner) evaluateInstrument(
 	stopPrice = QuantizePriceFloor(entryPrice*(1.0-slBps/10_000.0), step)
 	tpPrice = QuantizePriceCeil(entryPrice*(1.0+tpBps/10_000.0), step)
 
-	signals = append(signals, Signal{
+	sig := Signal{
 		Type:                SignalBuyCandidate,
 		Direction:           "buy",
 		Urgency:             "normal",
@@ -1169,11 +1311,20 @@ func (s *Scanner) evaluateInstrument(
 		ATR1415mPct:         sanitizeFloat(ind15m.ATRPct),
 		ATR145mPct:          sanitizeFloat(ind5m.ATRPct),
 		VolumeRatio:         sanitizeFloat(ind5m.VolumeRatio),
+		RequiredCashRUB:     sanitizeFloat(math.Round(requiredCashRUB*100) / 100),
 		Reason: fmt.Sprintf(
 			"MTF pullback buy: close5m=%.4f > vwap=%.4f & ema21_15m=%.4f, rsi14=%.1f (prev %.1f), vol_ratio=%.2f, spread=%.2fbps, imb=%.2f, sl=-%.0fbps, tp=+%.0fbps",
 			last5.Close, ind5m.VWAPSession, ind15m.EMA21, ind5m.RSI14, ind5m.PrevRSI14, ind5m.VolumeRatio, ob.SpreadBps, ob.Imbalance, slBps, tpBps,
 		),
-	})
+	}
+	if unparkLots > 0 {
+		sig.UnparkUID = parkQuote.Inst.UID
+		sig.UnparkTicker = parkQuote.Inst.Ticker
+		sig.UnparkLots = unparkLots
+		sig.UnparkLimitPrice = sanitizeFloat(unparkUnitBid)
+		sig.Reason += fmt.Sprintf("; unpark %d lots of %s @ %.2f first", unparkLots, parkQuote.Inst.Ticker, unparkUnitBid)
+	}
+	signals = append(signals, sig)
 	return snap, signals, nil
 }
 
@@ -1193,10 +1344,20 @@ func (s *Scanner) checkStaleOrder(
 
 	stale := false
 	var reason string
+	isCashParking := s.Cfg.IsCashParkingUID(ord.uid)
 	if ord.direction == "sell" {
 		if ageSec >= int64(s.Cfg.SignalStaleSellOrderSec) {
 			stale = true
 			reason = fmt.Sprintf("unfilled SELL order %s aged %ds >= %ds", ord.orderID, ageSec, s.Cfg.SignalStaleSellOrderSec)
+		}
+	} else if isCashParking {
+		switch {
+		case sess.SessionPhase == PhaseClosingAuction:
+			stale = true
+			reason = fmt.Sprintf("active cash-parking BUY order %s not allowed during closing auction, cancel immediately", ord.orderID)
+		case ageSec >= int64(s.Cfg.SignalStaleSellOrderSec):
+			stale = true
+			reason = fmt.Sprintf("unfilled cash-parking BUY order %s aged %ds >= %ds", ord.orderID, ageSec, s.Cfg.SignalStaleSellOrderSec)
 		}
 	} else {
 		switch {
@@ -1258,6 +1419,172 @@ func clampFloat(v, lo, hi float64) float64 {
 	return v
 }
 
+func (s *Scanner) loadCashParkingQuote(roCtx context.Context) cashParkingQuote {
+	if s.Cfg == nil || strings.TrimSpace(s.Cfg.CashParkingUID) == "" {
+		return cashParkingQuote{}
+	}
+	inst, ok := s.Cache.Resolve(strings.TrimSpace(s.Cfg.CashParkingUID))
+	if !ok || inst.UID == "" || inst.Lot <= 0 {
+		return cashParkingQuote{}
+	}
+	q := cashParkingQuote{
+		Inst: inst,
+		Step: instStepRUB(inst),
+	}
+	statuses, err := FetchTradingStatuses(roCtx, s.CL.MarketData, []instruments.Instrument{inst})
+	if err != nil || len(statuses) == 0 {
+		return q
+	}
+	q.Status = statuses[0]
+	q.TradableNow = q.Status.TradableNow
+
+	obResp, err := s.CL.MarketData.GetOrderBook(roCtx, &investapi.GetOrderBookRequest{
+		InstrumentId: proto.String(inst.UID),
+		Depth:        10,
+	})
+	if err != nil {
+		return q
+	}
+	bids := make([]BookLevel, 0, len(obResp.GetBids()))
+	for _, b := range obResp.GetBids() {
+		bids = append(bids, BookLevel{
+			Price: instPriceRUB(tinvest.QuotationToFloat(b.GetPrice()), inst),
+			Lots:  b.GetQuantity(),
+		})
+	}
+	asks := make([]BookLevel, 0, len(obResp.GetAsks()))
+	for _, a := range obResp.GetAsks() {
+		asks = append(asks, BookLevel{
+			Price: instPriceRUB(tinvest.QuotationToFloat(a.GetPrice()), inst),
+			Lots:  a.GetQuantity(),
+		})
+	}
+	ob := ComputeOrderBookMetrics(bids, asks)
+	q.OrderBook = ob
+	q.Valid = ob.Valid
+	return q
+}
+
+func (s *Scanner) evaluateCashParking(
+	sess SessionInfo,
+	acc accountState,
+	parkQuote cashParkingQuote,
+	tradingAllowed bool,
+	ordersRem int,
+	turnoverRem float64,
+) (Signal, bool) {
+	if !tradingAllowed || s.Cfg.AllowedTradeAccountID == "" {
+		return Signal{}, false
+	}
+	if !sess.MarketOpen || sess.SessionPhase != PhaseMain {
+		return Signal{}, false
+	}
+	inSweepHours := sess.EntryWindowOpen || sess.EODFlattenWindow ||
+		(s.Cfg.SignalMainCloseMin > s.Cfg.SignalEntryStartMin && sess.MinutesToMainClose <= (s.Cfg.SignalMainCloseMin-s.Cfg.SignalEntryStartMin))
+	if !inSweepHours {
+		return Signal{}, false
+	}
+	if !parkQuote.TradableNow || !parkQuote.Valid || parkQuote.OrderBook.BestAsk <= 0 || parkQuote.Inst.Lot <= 0 {
+		return Signal{}, false
+	}
+	maxSpread := s.Cfg.CashParkingMaxSpreadBps
+	if maxSpread <= 0 {
+		maxSpread = 3.0
+	}
+	if parkQuote.OrderBook.SpreadBps > maxSpread {
+		return Signal{}, false
+	}
+	if acc.activeParkingBuys > 0 || acc.activeParkingSells > 0 || acc.activeBuysCount > 0 {
+		return Signal{}, false
+	}
+	// В EOD-окне ждём полного закрытия всех интрадей-акций, чтобы запарковать весь кэш одним ордером.
+	if sess.EODFlattenWindow && len(acc.positions) > 0 {
+		return Signal{}, false
+	}
+
+	minSweep := s.Cfg.CashParkingMinSweepRUB
+	if minSweep <= 0 {
+		minSweep = 1000.0
+	}
+	bufRUB := s.Cfg.CashParkingBufferRUB
+	if bufRUB < 0 {
+		bufRUB = 0
+	}
+
+	reserveRUB := bufRUB
+	if sess.EntryWindowOpen && !acc.dailyLossHalted && !acc.opsStatsUnavailable {
+		targetShare := s.Cfg.SignalTargetPositionShare
+		if targetShare <= 0 {
+			targetShare = 0.24
+		}
+		slotRUB := targetShare * acc.totalRUB
+		if slotRUB <= 0 {
+			slotRUB = 12_000.0
+		}
+		intradayTrigger := math.Max(1.12*slotRUB, bufRUB+minSweep)
+		if acc.freeRUB < intradayTrigger {
+			// Внутри окна входов (10:00-18:00 МСК) <=1 освободившегося слота оставляем в RUB без лишнего туда-обратно в TMON@.
+			return Signal{}, false
+		}
+		if acc.equityTradesToday > 0 {
+			reserveRUB = math.Max(1.03*slotRUB, bufRUB)
+		}
+	}
+
+	availToPark := acc.freeRUB - reserveRUB
+	if availToPark < minSweep {
+		return Signal{}, false
+	}
+
+	askPrice := QuantizePriceCeil(parkQuote.OrderBook.BestAsk, parkQuote.Step)
+	parkFeeRate := math.Max(0, s.Cfg.CashParkingFeeBps) / 10_000.0
+	lotCostWithFee := float64(parkQuote.Inst.Lot) * askPrice * (1.0 + parkFeeRate)
+	if lotCostWithFee <= 0 {
+		return Signal{}, false
+	}
+	parkLots := int64(math.Floor(availToPark / lotCostWithFee))
+	if parkLots < 1 {
+		return Signal{}, false
+	}
+	parkNotional := float64(parkLots) * float64(parkQuote.Inst.Lot) * askPrice
+	if parkNotional < minSweep {
+		return Signal{}, false
+	}
+
+	askDepthRUB := parkQuote.OrderBook.AskNotionalPerShareTop5 * float64(parkQuote.Inst.Lot)
+	if askDepthRUB <= 0 {
+		askDepthRUB = float64(parkQuote.OrderBook.AskVolTop5) * float64(parkQuote.Inst.Lot) * parkQuote.OrderBook.BestAsk
+	}
+	if askDepthRUB < 2.0*parkNotional {
+		return Signal{}, false
+	}
+	if ordersRem <= 2*len(acc.positions)+3 {
+		return Signal{}, false
+	}
+	if turnoverRem < parkNotional+1.5*acc.openPositionsVal {
+		return Signal{}, false
+	}
+
+	return Signal{
+		Type:                SignalCashPark,
+		Direction:           "buy",
+		Urgency:             "normal",
+		UID:                 parkQuote.Inst.UID,
+		Ticker:              parkQuote.Inst.Ticker,
+		Lot:                 parkQuote.Inst.Lot,
+		Price:               sanitizeFloat(askPrice),
+		SuggestedLimitPrice: sanitizeFloat(askPrice),
+		SuggestedLots:       parkLots,
+		SpreadBps:           sanitizeFloat(math.Round(parkQuote.OrderBook.SpreadBps*100) / 100),
+		Imbalance:           sanitizeFloat(math.Round(parkQuote.OrderBook.Imbalance*1000) / 1000),
+		RequiredCashRUB:     sanitizeFloat(math.Round(parkNotional*(1.0+parkFeeRate)*100) / 100),
+		Reason: fmt.Sprintf(
+			"park idle cash %.0f RUB into %s (%d lots @ %.2f, spread %.2fbps, keeping %.0f RUB free)",
+			parkNotional, parkQuote.Inst.Ticker, parkLots, askPrice, parkQuote.OrderBook.SpreadBps, acc.freeRUB-parkNotional*(1.0+parkFeeRate),
+		),
+	}, true
+}
+
 func signalPriority(sigType string) int {
 	switch sigType {
 	case SignalStopLoss:
@@ -1272,6 +1599,8 @@ func signalPriority(sigType string) int {
 		return 4
 	case SignalBuyCandidate:
 		return 5
+	case SignalCashPark:
+		return 6
 	default:
 		return 9
 	}
