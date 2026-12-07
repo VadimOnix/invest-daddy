@@ -32,8 +32,11 @@ type Fake struct {
 	GetPortfolioFunc   func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error)
 	GetPositionsFunc   func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error)
 	GetOpsByCursorFunc func(context.Context, *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error)
-	GetLastPricesFunc  func(context.Context, *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error)
-	GetOrderBookFunc   func(context.Context, *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error)
+	GetLastPricesFunc      func(context.Context, *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error)
+	GetOrderBookFunc       func(context.Context, *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error)
+	GetCandlesFunc         func(context.Context, *investapi.GetCandlesRequest) (*investapi.GetCandlesResponse, error)
+	GetTradingStatusFunc   func(context.Context, *investapi.GetTradingStatusRequest) (*investapi.GetTradingStatusResponse, error)
+	GetTradingStatusesFunc func(context.Context, *investapi.GetTradingStatusesRequest) (*investapi.GetTradingStatusesResponse, error)
 	SharesFunc         func(context.Context, *investapi.InstrumentsRequest) (*investapi.SharesResponse, error)
 	BondsFunc          func(context.Context, *investapi.InstrumentsRequest) (*investapi.BondsResponse, error)
 	EtfsFunc           func(context.Context, *investapi.InstrumentsRequest) (*investapi.EtfsResponse, error)
@@ -119,6 +122,27 @@ func (f *Fake) GetOrderBook(ctx context.Context, r *investapi.GetOrderBookReques
 		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetOrderBookFunc not set")
 	}
 	return f.GetOrderBookFunc(ctx, r)
+}
+func (f *Fake) GetCandles(ctx context.Context, r *investapi.GetCandlesRequest) (*investapi.GetCandlesResponse, error) {
+	f.record(ctx, "GetCandles")
+	if f.GetCandlesFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetCandlesFunc not set")
+	}
+	return f.GetCandlesFunc(ctx, r)
+}
+func (f *Fake) GetTradingStatus(ctx context.Context, r *investapi.GetTradingStatusRequest) (*investapi.GetTradingStatusResponse, error) {
+	f.record(ctx, "GetTradingStatus")
+	if f.GetTradingStatusFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetTradingStatusFunc not set")
+	}
+	return f.GetTradingStatusFunc(ctx, r)
+}
+func (f *Fake) GetTradingStatuses(ctx context.Context, r *investapi.GetTradingStatusesRequest) (*investapi.GetTradingStatusesResponse, error) {
+	f.record(ctx, "GetTradingStatuses")
+	if f.GetTradingStatusesFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetTradingStatusesFunc not set")
+	}
+	return f.GetTradingStatusesFunc(ctx, r)
 }
 func (f *Fake) Shares(ctx context.Context, r *investapi.InstrumentsRequest) (*investapi.SharesResponse, error) {
 	f.record(ctx, "Shares")
