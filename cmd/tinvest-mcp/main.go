@@ -18,6 +18,7 @@ import (
 
 	"github.com/VadimOnix/invest-daddy/internal/bybitapp"
 	"github.com/VadimOnix/invest-daddy/internal/config"
+	"github.com/VadimOnix/invest-daddy/internal/dividend"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
 	"github.com/VadimOnix/invest-daddy/internal/mcptools"
 	"github.com/VadimOnix/invest-daddy/internal/risk"
@@ -74,6 +75,16 @@ func main() {
 		h.CL = cl
 		h.Cache = instruments.New(filepath.Join(cfg.CacheDir, "instruments.json"), 24*time.Hour, instruments.FetchAll(cl, cfg.ReadToken))
 		h.Risk = riskEng
+		divJournal, err := dividend.OpenJournal(filepath.Join(cfg.CacheDir, "dividend_journal.json"))
+		if err != nil {
+			log.Fatalf("dividend journal: %v", err)
+		}
+		divPaper, err := dividend.OpenPaperStore(filepath.Join(cfg.CacheDir, "dividend_paper.json"))
+		if err != nil {
+			log.Fatalf("dividend paper store: %v", err)
+		}
+		h.DivJournal = divJournal
+		h.DivPaper = divPaper
 	}
 
 	var bybitRT *bybitapp.Runtime

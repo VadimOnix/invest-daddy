@@ -33,6 +33,11 @@ var (
 	ErrDFASellForbidden    = errors.New("DFA sell orders are disabled (Buy-to-Maturity policy)")
 	ErrDFAIssuerShare      = errors.New("DFA issuer concentration would exceed DFA_MAX_ISSUER_SHARE")
 	ErrDFABBBShare         = errors.New("DFA BBB-tier bucket would exceed DFA_MAX_BBB_SHARE")
+
+	ErrFuturesForbidden          = errors.New("futures trading is disabled or speculative direction forbidden")
+	ErrUnhedgedFutureShort       = errors.New("future short notional exceeds hedged spot share exposure")
+	ErrInsufficientMarginReserve = errors.New("insufficient free RUB for futures GO reserve and cash cushion")
+	ErrSpotHedgeLocked           = errors.New("cannot sell spot shares while open futures short exceeds remaining hedge")
 )
 
 // instrumentTypes — допустимые instruments.Instrument.Type для торговли.
@@ -68,6 +73,16 @@ type Snapshot struct {
 	// показывает свободными для заявки B). Отслеживание in-flight заявок на
 	// стороне движка не требуется — блокировку делает брокер.
 	PositionLots map[string]int64
+	// FutureLots — знаковый баланс фьючерсов по uid (>0 лонг, <0 шорт).
+	// Заполняется из GetPositions().Futures[].Balance (с учётом блокировки).
+	FutureLots map[string]int64
+	// FutureShortNotionalRUB — суммарный текущий номинал открытых коротких
+	// фьючерсов (в рублях, >= 0) по всему счёту.
+	FutureShortNotionalRUB float64
+	// SpotShareValueRUB — суммарная рыночная стоимость открытых спотовых акций
+	// (строго type=="share", НЕ включая БПИФы SBFR/TMON@/LQDT и облигации),
+	// выступающих базой для хеджированного шорта FORTS.
+	SpotShareValueRUB float64
 }
 
 type Engine struct {
@@ -249,6 +264,9 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 	if !strings.EqualFold(inst.Currency, "rub") {
 		return 0, fmt.Errorf("%w: %s is %s", ErrUnsupportedCurrency, inst.Ticker, inst.Currency)
 	}
+	if inst.Type == "future" {
+		return e.checkFuture(in, inst, snap)
+	}
 	if !instrumentTypes[inst.Type] {
 		return 0, fmt.Errorf("%w: instrument type %q not tradable", ErrNotWhitelisted, inst.Type)
 	}
@@ -310,6 +328,23 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 	if !(sum > 0) || math.IsInf(sum, 0) {
 		return 0, fmt.Errorf("%w: order sum is not a positive finite number (%v)", ErrInvalidOrder, sum)
 	}
+	// Порядок закрытия хеджированной пары: при открытом коротком фьючерсе
+	// нельзя продавать спотовые акции, если оставшийся объём акций перестаёт
+	// покрывать текущий номинал шорта. Сначала необходимо сократить шорт.
+	if in.Direction == "sell" && inst.Type == "share" && snap.FutureShortNotionalRUB > 0 {
+		remainingSpot := snap.SpotShareValueRUB - sum
+		if remainingSpot < 0 {
+			remainingSpot = 0
+		}
+		maxRatio := e.cfg.HedgedFuturesMaxRatio
+		if maxRatio <= 0 {
+			maxRatio = 1.10
+		}
+		if remainingSpot*maxRatio+1e-6 < snap.FutureShortNotionalRUB {
+			return 0, fmt.Errorf("%w: remaining spot shares %.2f * %.2f < open future short %.2f (close short first)",
+				ErrSpotHedgeLocked, remainingSpot, maxRatio, snap.FutureShortNotionalRUB)
+		}
+	}
 	isCashParking := e.cfg.IsCashParkingUID(inst.UID)
 	maxOrder := e.cfg.MaxOrderRUB
 	if isCashParking && snap.TotalRUB > 0 && !math.IsInf(snap.TotalRUB, 0) {
@@ -357,6 +392,110 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 		}
 	}
 	return sum, nil
+}
+
+// checkFuture проверяет заявку на фьючерс FORTS (MXI / IMOEXF) строго в режиме
+// хеджированного шорта под спотовые акции (по образцу internal/bybitrisk):
+//   - отключено по умолчанию (ALLOW_HEDGED_FUTURES=false -> fail-closed);
+//   - запрещён направленный (непокрытый) шорт и спекулятивный лонг;
+//   - покупка (buy) разрешена только в пределах закрытия открытого шорта (reduce-only);
+//   - продажа (sell) требует покрытия спотовыми акциями (type=="share", без SBFR/TMON@)
+//     и наличия свободных рублей >= max(ГО брокера, 30% номинала) + 5% буфера портфеля + комиссии.
+func (e *Engine) checkFuture(in OrderIntent, inst instruments.Instrument, snap Snapshot) (float64, error) {
+	if !e.cfg.AllowHedgedFutures {
+		return 0, fmt.Errorf("%w: ALLOW_HEDGED_FUTURES=false (%s)", ErrFuturesForbidden, inst.Ticker)
+	}
+	if inst.Lot <= 0 {
+		return 0, fmt.Errorf("%w: future lot must be positive, got %d", ErrInvalidOrder, inst.Lot)
+	}
+	if in.Lots <= 0 {
+		return 0, fmt.Errorf("%w: lots must be positive, got %d", ErrInvalidOrder, in.Lots)
+	}
+	if !(in.Price > 0) || math.IsInf(in.Price, 0) || in.Price > 1e9 {
+		return 0, fmt.Errorf("%w: price must be positive finite <= 1e9, got %v", ErrInvalidOrder, in.Price)
+	}
+	ptVal := inst.PointValueRUB()
+	if !(ptVal > 0) || math.IsInf(ptVal, 0) {
+		return 0, fmt.Errorf("%w: future %s missing valid point value (step=%v amount=%v)",
+			ErrInvalidOrder, inst.Ticker, inst.MinPriceIncrement, inst.MinPriceIncrementAmount)
+	}
+	priceQ := tinvest.FloatToQuotation(in.Price)
+	priceNanos, okP := quotationNanos(priceQ)
+	if !okP || priceNanos <= 0 {
+		return 0, fmt.Errorf("%w: quantized price must be >= 1e-9, got %v", ErrInvalidOrder, in.Price)
+	}
+	if inst.MinPriceIncrement > 0 {
+		stepNanos, okS := quotationNanos(tinvest.FloatToQuotation(inst.MinPriceIncrement))
+		if !okS || stepNanos <= 0 || priceNanos%stepNanos != 0 {
+			return 0, fmt.Errorf("%w: future price %v is not a multiple of min_price_increment %v",
+				ErrInvalidOrder, in.Price, inst.MinPriceIncrement)
+		}
+	}
+	if in.Direction != "buy" && in.Direction != "sell" {
+		return 0, fmt.Errorf("%w: direction must be \"buy\" or \"sell\", got %q", ErrInvalidOrder, in.Direction)
+	}
+
+	unitPrice := tinvest.QuotationToFloat(priceQ)
+	notionalRUB := float64(in.Lots) * float64(inst.Lot) * unitPrice * ptVal
+	if !(notionalRUB > 0) || math.IsInf(notionalRUB, 0) {
+		return 0, fmt.Errorf("%w: future notional invalid (%v)", ErrInvalidOrder, notionalRUB)
+	}
+
+	curLots := snap.FutureLots[inst.UID]
+	if in.Direction == "buy" {
+		// Покупка фьючерса разрешена только для сокращения/закрытия существующего шорта.
+		if curLots >= 0 || in.Lots > -curLots {
+			return 0, fmt.Errorf("%w: speculative future buy forbidden (current signed lots=%d, buying=%d)",
+				ErrFuturesForbidden, curLots, in.Lots)
+		}
+		return notionalRUB, nil
+	}
+
+	// Direction == "sell": открытие/увеличение хеджирующего шорта.
+	if inst.ExpirationDate != "" && inst.ExpirationDate < e.today() {
+		return 0, fmt.Errorf("%w: future %s expired on %s", ErrInvalidOrder, inst.Ticker, inst.ExpirationDate)
+	}
+	if !(notionalRUB <= e.cfg.MaxOrderRUB) || math.IsInf(e.cfg.MaxOrderRUB, 0) {
+		return 0, fmt.Errorf("%w: future notional %.2f > %.2f", ErrOrderTooBig, notionalRUB, e.cfg.MaxOrderRUB)
+	}
+	if math.IsNaN(snap.SpotShareValueRUB) || math.IsInf(snap.SpotShareValueRUB, 0) || snap.SpotShareValueRUB <= 0 {
+		return 0, fmt.Errorf("%w: no verified spot share holdings to hedge (spot_shares=%.2f)",
+			ErrUnhedgedFutureShort, snap.SpotShareValueRUB)
+	}
+	if math.IsNaN(snap.FutureShortNotionalRUB) || math.IsInf(snap.FutureShortNotionalRUB, 0) || snap.FutureShortNotionalRUB < 0 {
+		return 0, fmt.Errorf("%w: invalid open future short notional (%v)", ErrInvalidOrder, snap.FutureShortNotionalRUB)
+	}
+	maxRatio := e.cfg.HedgedFuturesMaxRatio
+	if maxRatio <= 0 {
+		maxRatio = 1.10
+	}
+	newShortNotional := snap.FutureShortNotionalRUB + notionalRUB
+	if newShortNotional > snap.SpotShareValueRUB*maxRatio+1e-6 {
+		return 0, fmt.Errorf("%w: resulting short %.2f > spot shares %.2f * %.2f",
+			ErrUnhedgedFutureShort, newShortNotional, snap.SpotShareValueRUB, maxRatio)
+	}
+
+	reserveFrac := e.cfg.HedgedFuturesMarginReserve
+	if reserveFrac <= 0 {
+		reserveFrac = 0.30
+	}
+	cushionFrac := e.cfg.HedgedFuturesCashCushion
+	if cushionFrac < 0 {
+		cushionFrac = 0
+	}
+	perContractNotional := float64(inst.Lot) * unitPrice * ptVal
+	perContractReserve := perContractNotional * reserveFrac
+	if inst.InitialMarginOnSell > perContractReserve {
+		perContractReserve = inst.InitialMarginOnSell
+	}
+	feeRUB := notionalRUB * (e.cfg.HedgedFuturesCommissionBps / 10_000)
+	requiredFreeRUB := snap.FutureShortNotionalRUB*reserveFrac + float64(in.Lots)*perContractReserve + snap.TotalRUB*cushionFrac + feeRUB
+	if !(snap.FreeRUB >= requiredFreeRUB) || math.IsNaN(snap.FreeRUB) || math.IsInf(snap.FreeRUB, 0) {
+		return 0, fmt.Errorf("%w: free RUB %.2f < required %.2f (GO/reserve %.2f + cushion %.2f + fee %.2f)",
+			ErrInsufficientMarginReserve, snap.FreeRUB, requiredFreeRUB,
+			snap.FutureShortNotionalRUB*reserveFrac+float64(in.Lots)*perContractReserve, snap.TotalRUB*cushionFrac, feeRUB)
+	}
+	return notionalRUB, nil
 }
 
 // checkDFA проверяет заявку строго в изолированном контуре «Цифрового счёта» (смарт-контракты debt_dfa):

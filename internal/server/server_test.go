@@ -235,7 +235,7 @@ func TestToolsListExposesNewToolsAndAnnotations(t *testing.T) {
 	raw, _ := io.ReadAll(resp.Body)
 	s := string(raw)
 
-	for _, name := range []string{"search_instruments", "get_order_book", "get_trading_status", "get_candles", "get_market_status", "scan_intraday_signals"} {
+	for _, name := range []string{"search_instruments", "get_order_book", "get_trading_status", "get_candles", "get_market_status", "scan_intraday_signals", "get_futures_margin", "record_dividend_event", "scan_dividend_signals", "dividend_paper_step"} {
 		if !strings.Contains(s, `"`+name+`"`) {
 			t.Errorf("expected tool %q in tools/list, got: %s", name, s)
 		}

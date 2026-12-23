@@ -739,3 +739,135 @@ func TestDFARiskIsolation_SellBlocked_IssuerCap_BBBCap_AndSeparateCounters(t *te
 		t.Fatalf("DFA counters must record 1 / 12000: got %d / %.2f", dfaOrders, dfaTurn)
 	}
 }
+
+func TestHedgedFuturesRiskControls(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{
+		"MCP_SECRET":                    "0123456789abcdef0123456789abcdef",
+		"TINVEST_TOKEN_RO":              "ro",
+		"TINVEST_TOKEN_TRADE":           "tr",
+		"ALLOWED_TRADE_ACCOUNT_ID":      "2306508045",
+		"TRADING_ENABLED":               "true",
+		"INSTRUMENT_WHITELIST":          "uid-sber,uid-mmh7",
+		"MAX_ORDER_RUB":                 "200000",
+		"MAX_TURNOVER_PER_DAY":          "1000000",
+		"MAX_ORDERS_PER_DAY":            "20",
+		"MAX_POSITION_SHARE":            "0.25",
+		"ALLOW_HEDGED_FUTURES":          "false",
+		"HEDGED_FUTURES_MARGIN_RESERVE": "0.30",
+		"HEDGED_FUTURES_CASH_CUSHION":   "0.05",
+		"HEDGED_FUTURES_MAX_RATIO":      "1.10",
+		"HEDGED_FUTURES_COMMISSION_BPS": "2.5",
+	}
+	cfg, err := config.Load(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit, err := OpenAudit(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { audit.Close() })
+	cs, err := NewCounterStore(filepath.Join(dir, "counters.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(cfg, cs, audit)
+	eng.today = func() string { return "2026-12-23" }
+
+	mmh7 := instruments.Instrument{
+		UID:                     "uid-mmh7",
+		Ticker:                  "MMH7",
+		ClassCode:               "SPBFUT",
+		Currency:                "rub",
+		Type:                    "future",
+		Lot:                     1,
+		MinPriceIncrement:       0.05,
+		MinPriceIncrementAmount: 0.50, // 10 RUB / pt
+		ExpirationDate:          "2027-03-18",
+		InitialMarginOnSell:     2643.88,
+		ShortEnabled:            true,
+	}
+	sber := instruments.Instrument{
+		UID: "uid-sber", Ticker: "SBER", ClassCode: "TQBR", Currency: "rub", Type: "share", Lot: 1, MinPriceIncrement: 0.01,
+	}
+
+	baseSnap := Snapshot{
+		TotalRUB:          300_000,
+		FreeRUB:           45_000, // 30% of 44,800 = 13,440 + 5% of 300k = 15,000 -> req ~28,451 <= 45,000
+		SpotShareValueRUB: 50_000,
+		PositionValueRUB:  map[string]float64{"uid-sber": 50_000},
+		PositionLots:      map[string]int64{"uid-sber": 185},
+		FutureLots:        map[string]int64{},
+	}
+
+	// 1. По умолчанию ALLOW_HEDGED_FUTURES=false — любая заявка по фьючерсу блокируется.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-mmh7", Lots: 2, Price: 2240.00, Direction: "sell",
+	}, mmh7, baseSnap); !errors.Is(err, ErrFuturesForbidden) {
+		t.Fatalf("want ErrFuturesForbidden when disabled, got %v", err)
+	}
+
+	cfg.AllowHedgedFutures = true
+
+	// 2. Спекулятивный лонг фьючерса запрещён (buy без открытого шорта).
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-mmh7", Lots: 1, Price: 2240.00, Direction: "buy",
+	}, mmh7, baseSnap); !errors.Is(err, ErrFuturesForbidden) {
+		t.Fatalf("want ErrFuturesForbidden for speculative long buy, got %v", err)
+	}
+
+	// 3. Непокрытый шорт (3 контракта = 67 200 ₽ > 50 000 * 1.10 = 55 000 ₽) блокируется.
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-mmh7", Lots: 3, Price: 2240.00, Direction: "sell",
+	}, mmh7, baseSnap); !errors.Is(err, ErrUnhedgedFutureShort) {
+		t.Fatalf("want ErrUnhedgedFutureShort, got %v", err)
+	}
+
+	// 4. Нехватка свободных рублей под резерв 30% + 5% буфер (даже если капитал в SBFR!) блокируется.
+	lowCashSnap := baseSnap
+	lowCashSnap.FreeRUB = 20_000 // меньше требуемых ~28 451 ₽
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-mmh7", Lots: 2, Price: 2240.00, Direction: "sell",
+	}, mmh7, lowCashSnap); !errors.Is(err, ErrInsufficientMarginReserve) {
+		t.Fatalf("want ErrInsufficientMarginReserve, got %v", err)
+	}
+
+	// 5. Хеджированный шорт 2 контрактов MXI (44 800 ₽ <= 55 000 ₽, FreeRUB 45 000 >= 28 451) проходит!
+	resShort, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-mmh7", Lots: 2, Price: 2240.00, Direction: "sell",
+	}, mmh7, baseSnap)
+	if err != nil {
+		t.Fatalf("hedged MXI short should pass, got %v", err)
+	}
+	if resShort.Sum != 44800 {
+		t.Fatalf("notional sum = %.2f, want 44800", resShort.Sum)
+	}
+
+	// 6. Нельзя продать спотовые акции ДО закрытия короткого фьючерса (ErrSpotHedgeLocked).
+	hedgedSnap := baseSnap
+	hedgedSnap.FutureLots = map[string]int64{"uid-mmh7": -2}
+	hedgedSnap.FutureShortNotionalRUB = 44_800
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-sber", Lots: 100, Price: 270.00, Direction: "sell",
+	}, sber, hedgedSnap); !errors.Is(err, ErrSpotHedgeLocked) {
+		t.Fatalf("want ErrSpotHedgeLocked when unwinding spot before short, got %v", err)
+	}
+
+	// 7. Закрытие шорта (buy 2 контрактов) разрешено даже при нулевых свободных рублях (reduce-only).
+	hedgedSnap.FreeRUB = 0
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-mmh7", Lots: 2, Price: 2240.00, Direction: "buy",
+	}, mmh7, hedgedSnap); err != nil {
+		t.Fatalf("reduce-only buyback of short must pass, got %v", err)
+	}
+
+	// 8. Истёкший контракт блокируется при открытии шорта.
+	expired := mmh7
+	expired.ExpirationDate = "2026-12-17"
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-mmh7", Lots: 1, Price: 2240.00, Direction: "sell",
+	}, expired, baseSnap); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatalf("want ErrInvalidOrder for expired future, got %v", err)
+	}
+}

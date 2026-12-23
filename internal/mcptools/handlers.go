@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/VadimOnix/invest-daddy/internal/config"
+	"github.com/VadimOnix/invest-daddy/internal/dividend"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
 	"github.com/VadimOnix/invest-daddy/internal/risk"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
@@ -23,12 +24,14 @@ type paperOrder struct {
 }
 
 type Handlers struct {
-	Cfg   *config.Config
-	CL    *tinvest.Clients
-	Cache *instruments.Cache
-	Risk  *risk.Engine
-	Bybit *BybitHandlers
-	Now   func() time.Time // опциональные часы для детерминированных тестов; nil -> time.Now
+	Cfg        *config.Config
+	CL         *tinvest.Clients
+	Cache      *instruments.Cache
+	Risk       *risk.Engine
+	Bybit      *BybitHandlers
+	DivJournal *dividend.JournalStore
+	DivPaper   *dividend.PaperStore
+	Now        func() time.Time // опциональные часы для детерминированных тестов; nil -> time.Now
 
 	tradeOnce sync.Once
 	tradeSem  chan struct{}

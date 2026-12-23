@@ -76,12 +76,27 @@ type Config struct {
 	SignalMaxDailyLossRUB      float64
 	SignalMaxConsecutiveLosses int
 
-	// Параметры автопарковки свободного кэша в фонд денежного рынка (например TMON@).
+	// Параметры автопарковки свободного кэша в фонд денежного рынка (например TMON@, SBFR, LQDT).
 	CashParkingUID          string
 	CashParkingBufferRUB    float64
 	CashParkingMinSweepRUB  float64
 	CashParkingMaxSpreadBps float64
 	CashParkingFeeBps       float64
+
+	// Параметры хеджированных фьючерсов FORTS и теневого/бумажного дивидендного движка (C4 Post / P5 Post).
+	AllowHedgedFutures         bool
+	HedgedFuturesMarginReserve float64
+	HedgedFuturesCashCushion   float64
+	HedgedFuturesMaxRatio      float64
+	HedgedFuturesCommissionBps float64
+
+	DividendMinYield      float64
+	DividendMaxYield      float64
+	DividendMinADVRUB     float64
+	DividendMaxSlots      int
+	DividendParkingUID    string
+	DividendRollDays      int
+	DividendMinExpiryDays int
 
 	// Изолированный контур «Цифрового счёта» (ЦФА / смарт-контракты Атомайз, debt_dfa).
 	AllowedDFAAccountID  string
@@ -218,6 +233,66 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 	if c.DFADistressBidPct, err = parseFloat(get("DFA_DISTRESS_BID_PCT", "96.0"), "DFA_DISTRESS_BID_PCT"); err != nil {
 		return nil, err
+	}
+
+	if c.AllowHedgedFutures, err = parseBool(getenv("ALLOW_HEDGED_FUTURES"), "ALLOW_HEDGED_FUTURES", false); err != nil {
+		return nil, err
+	}
+	if c.HedgedFuturesMarginReserve, err = parseFloat(get("HEDGED_FUTURES_MARGIN_RESERVE", "0.30"), "HEDGED_FUTURES_MARGIN_RESERVE"); err != nil {
+		return nil, err
+	}
+	if c.HedgedFuturesCashCushion, err = parseFloat(get("HEDGED_FUTURES_CASH_CUSHION", "0.05"), "HEDGED_FUTURES_CASH_CUSHION"); err != nil {
+		return nil, err
+	}
+	if c.HedgedFuturesMaxRatio, err = parseFloat(get("HEDGED_FUTURES_MAX_RATIO", "1.10"), "HEDGED_FUTURES_MAX_RATIO"); err != nil {
+		return nil, err
+	}
+	if c.HedgedFuturesCommissionBps, err = parseFloat(get("HEDGED_FUTURES_COMMISSION_BPS", "2.5"), "HEDGED_FUTURES_COMMISSION_BPS"); err != nil {
+		return nil, err
+	}
+	if !(c.HedgedFuturesMarginReserve >= 0.10 && c.HedgedFuturesMarginReserve <= 1.0) {
+		return nil, fmt.Errorf("HEDGED_FUTURES_MARGIN_RESERVE must be in [0.10, 1.0], got %v", c.HedgedFuturesMarginReserve)
+	}
+	if !(c.HedgedFuturesCashCushion >= 0 && c.HedgedFuturesCashCushion <= 0.50) {
+		return nil, fmt.Errorf("HEDGED_FUTURES_CASH_CUSHION must be in [0, 0.50], got %v", c.HedgedFuturesCashCushion)
+	}
+	if !(c.HedgedFuturesMaxRatio >= 0.50 && c.HedgedFuturesMaxRatio <= 1.25) {
+		return nil, fmt.Errorf("HEDGED_FUTURES_MAX_RATIO must be in [0.50, 1.25], got %v", c.HedgedFuturesMaxRatio)
+	}
+	if !(c.HedgedFuturesCommissionBps >= 0 && c.HedgedFuturesCommissionBps <= 100) {
+		return nil, fmt.Errorf("HEDGED_FUTURES_COMMISSION_BPS must be in [0, 100], got %v", c.HedgedFuturesCommissionBps)
+	}
+
+	if c.DividendMinYield, err = parseFloat(get("DIVIDEND_MIN_YIELD", "0.05"), "DIVIDEND_MIN_YIELD"); err != nil {
+		return nil, err
+	}
+	if c.DividendMaxYield, err = parseFloat(get("DIVIDEND_MAX_YIELD", "0.15"), "DIVIDEND_MAX_YIELD"); err != nil {
+		return nil, err
+	}
+	if c.DividendMinADVRUB, err = parseFloat(get("DIVIDEND_MIN_ADV_RUB", "50000000"), "DIVIDEND_MIN_ADV_RUB"); err != nil {
+		return nil, err
+	}
+	if c.DividendMaxSlots, err = strconv.Atoi(get("DIVIDEND_MAX_SLOTS", "5")); err != nil {
+		return nil, fmt.Errorf("DIVIDEND_MAX_SLOTS: %w", err)
+	}
+	c.DividendParkingUID = get("DIVIDEND_PARKING_UID", "d608ce11-401c-4052-9aba-c72d61146337")
+	if c.DividendRollDays, err = strconv.Atoi(get("DIVIDEND_ROLL_DAYS", "5")); err != nil {
+		return nil, fmt.Errorf("DIVIDEND_ROLL_DAYS: %w", err)
+	}
+	if c.DividendMinExpiryDays, err = strconv.Atoi(get("DIVIDEND_MIN_EXPIRY_DAYS", "12")); err != nil {
+		return nil, fmt.Errorf("DIVIDEND_MIN_EXPIRY_DAYS: %w", err)
+	}
+	if !(c.DividendMinYield > 0 && c.DividendMinYield < c.DividendMaxYield && c.DividendMaxYield <= 0.50) {
+		return nil, fmt.Errorf("DIVIDEND_MIN_YIELD (%v) and DIVIDEND_MAX_YIELD (%v) must satisfy 0 < min < max <= 0.50", c.DividendMinYield, c.DividendMaxYield)
+	}
+	if !(c.DividendMinADVRUB > 0) {
+		return nil, fmt.Errorf("DIVIDEND_MIN_ADV_RUB must be > 0, got %v", c.DividendMinADVRUB)
+	}
+	if c.DividendMaxSlots <= 0 || c.DividendMaxSlots > 20 {
+		return nil, fmt.Errorf("DIVIDEND_MAX_SLOTS must be in [1, 20], got %d", c.DividendMaxSlots)
+	}
+	if c.DividendRollDays < 1 || c.DividendMinExpiryDays <= c.DividendRollDays {
+		return nil, fmt.Errorf("DIVIDEND_MIN_EXPIRY_DAYS (%d) must be > DIVIDEND_ROLL_DAYS (%d) >= 1", c.DividendMinExpiryDays, c.DividendRollDays)
 	}
 	if !(c.DFAMaxOrderRUB > 0) {
 		return nil, fmt.Errorf("DFA_MAX_ORDER_RUB must be > 0, got %v", c.DFAMaxOrderRUB)

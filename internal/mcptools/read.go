@@ -550,19 +550,19 @@ func (h *Handlers) GetOperations(ctx context.Context, _ *mcp.CallToolRequest, in
 		pay := tinvest.MoneyToFloat(op.GetPayment())
 		cur := op.GetPayment().GetCurrency()
 		item := OperationOut{
-			ID:            op.GetId(),
-			Cursor:        op.GetCursor(),
-			Type:          op.GetType().String(),
-			InstrumentUID: op.GetInstrumentUid(),
-			Name:          op.GetName(),
-			Description:   op.GetDescription(),
+			ID:                 op.GetId(),
+			Cursor:             op.GetCursor(),
+			Type:               op.GetType().String(),
+			InstrumentUID:      op.GetInstrumentUid(),
+			Name:               op.GetName(),
+			Description:        op.GetDescription(),
 			Quantity:           op.GetQuantity(),
 			Price:              tinvest.MoneyToFloat(op.GetPrice()),
 			PriceCurrency:      op.GetPrice().GetCurrency(),
 			Commission:         tinvest.MoneyToFloat(op.GetCommission()),
 			CommissionCurrency: op.GetCommission().GetCurrency(),
 			Payment:            pay,
-			Currency:      cur,
+			Currency:           cur,
 		}
 		if op.GetDate() != nil {
 			item.Date = op.GetDate().AsTime().Format(time.RFC3339)
@@ -700,7 +700,7 @@ func (h *Handlers) GetBondDetails(ctx context.Context, _ *mcp.CallToolRequest, i
 
 type SearchInstrumentsIn struct {
 	Query           string `json:"query,omitempty" jsonschema:"тикер, uid, figi или подстрока названия (без учёта регистра)"`
-	Type            string `json:"type,omitempty" jsonschema:"фильтр по типу: share, bond, etf, currency"`
+	Type            string `json:"type,omitempty" jsonschema:"фильтр по типу: share, bond, etf, currency, debt_dfa, future"`
 	WhitelistedOnly bool   `json:"whitelisted_only,omitempty" jsonschema:"вернуть только инструменты из INSTRUMENT_WHITELIST"`
 	Limit           int    `json:"limit,omitempty" jsonschema:"максимум результатов (по умолчанию 20, максимум 100)"`
 }
@@ -1010,4 +1010,13 @@ func RegisterRead(s *mcp.Server, h *Handlers) {
 		Description: "Полный интрадей-скан whitelist и текущих позиций/ордеров на ALLOWED_TRADE_ACCOUNT_ID: сигналы управления риском (STOP_LOSS, TAKE_PROFIT, TIME_STOP_EOD, TIME_STOP, STALE_ORDER), кандидаты BUY_CANDIDATE и детальные метрики 5m/15m + стакана по каждому тикеру."}, h.ScanIntradaySignals)
 	mcp.AddTool(s, &mcp.Tool{Name: "scan_dfa_signals", Annotations: roAnn,
 		Description: "Полный скан «Цифрового счёта» (ALLOWED_DFA_ACCOUNT_ID, смарт-контракты ЦФА Атомайз): текущие позиции и ближайшие погашения, расчёт встроенного НКД (Fair Dirty Price) и чистой доходности Net YTM (после 0.20% комиссии), контроль лимитов эмитента (<=25%) и корзины BBB+ (<=20%), сигналы DFA_SNIPE_BUY, DFA_PASSIVE_BUY, DFA_STALE_ORDER и DFA_DISTRESS_ALERT."}, h.ScanDFASignals)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_futures_margin", Annotations: roAnn,
+		Description: "Живое гарантийное обеспечение (ГО покупки/продажи), шаг цены, номинал, дата экспирации и автоподбор ближайшего ликвидного мини-фьючерса MXI (MM*) и вечного IMOEXF на срочном рынке FORTS."}, h.GetFuturesMargin)
+	mcp.AddTool(s, &mcp.Tool{Name: "scan_dividend_signals", Annotations: roAnn,
+		Description: "Zero-lookahead скан теневого журнала дивидендных событий MOEX (C4 Post / C4 Pre / P5 Post): проверка ADV20 >= 50 млн ₽, дивдоходности 5–15%, статуса торгов, живого ГО MXI и расчёт целых лотов акций и контрактов MXI без выставления заявок."}, h.ScanDividendSignals)
+	localAnn := &mcp.ToolAnnotations{ReadOnlyHint: false}
+	mcp.AddTool(s, &mcp.Tool{Name: "record_dividend_event", Annotations: localAnn,
+		Description: "Запись/обновление версионированного дивидендного события (рекомендация СД, утверждение, изменение, отмена ГОСА) в локальный теневой журнал с авторасчётом дат T+1 и RO-сверкой против GetDividends брокера. Заявок на биржу не отправляет."}, h.RecordDividendEvent)
+	mcp.AddTool(s, &mcp.Tool{Name: "dividend_paper_step", Annotations: localAnn,
+		Description: "Просмотр или дневной шаг параллельных виртуальных бумажных портфелей (P5_POST_50K, P5_POST_300K, C4_POST_300K, C4_PRE_300K, C4_POST_600K, BENCH_SBFR/LQDT/TMON@) по рыночным ценам с проверкой баланса до копейки. Заявок на биржу не отправляет."}, h.DividendPaperStep)
 }

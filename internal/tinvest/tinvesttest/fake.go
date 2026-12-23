@@ -28,27 +28,32 @@ type Fake struct {
 	LastMD metadata.MD // metadata последнего вызова
 	Calls  map[string]int
 
-	GetAccountsFunc    func(context.Context, *investapi.GetAccountsRequest) (*investapi.GetAccountsResponse, error)
-	GetPortfolioFunc   func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error)
-	GetPositionsFunc   func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error)
-	GetOpsByCursorFunc func(context.Context, *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error)
-	GetLastPricesFunc      func(context.Context, *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error)
-	GetOrderBookFunc       func(context.Context, *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error)
-	GetCandlesFunc         func(context.Context, *investapi.GetCandlesRequest) (*investapi.GetCandlesResponse, error)
-	GetTradingStatusFunc   func(context.Context, *investapi.GetTradingStatusRequest) (*investapi.GetTradingStatusResponse, error)
-	GetTradingStatusesFunc func(context.Context, *investapi.GetTradingStatusesRequest) (*investapi.GetTradingStatusesResponse, error)
-	SharesFunc         func(context.Context, *investapi.InstrumentsRequest) (*investapi.SharesResponse, error)
-	BondsFunc          func(context.Context, *investapi.InstrumentsRequest) (*investapi.BondsResponse, error)
-	EtfsFunc           func(context.Context, *investapi.InstrumentsRequest) (*investapi.EtfsResponse, error)
-	CurrenciesFunc     func(context.Context, *investapi.InstrumentsRequest) (*investapi.CurrenciesResponse, error)
-	BondByFunc          func(context.Context, *investapi.InstrumentRequest) (*investapi.BondResponse, error)
-	GetInstrumentByFunc func(context.Context, *investapi.InstrumentRequest) (*investapi.InstrumentResponse, error)
-	FindInstrumentFunc  func(context.Context, *investapi.FindInstrumentRequest) (*investapi.FindInstrumentResponse, error)
-	GetBondCouponsFunc  func(context.Context, *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error)
-	PostOrderFunc      func(context.Context, *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error)
-	CancelOrderFunc    func(context.Context, *investapi.CancelOrderRequest) (*investapi.CancelOrderResponse, error)
-	GetOrdersFunc      func(context.Context, *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error)
-	GetOrderStateFunc  func(context.Context, *investapi.GetOrderStateRequest) (*investapi.OrderState, error)
+	GetAccountsFunc         func(context.Context, *investapi.GetAccountsRequest) (*investapi.GetAccountsResponse, error)
+	GetMarginAttributesFunc func(context.Context, *investapi.GetMarginAttributesRequest) (*investapi.GetMarginAttributesResponse, error)
+	GetPortfolioFunc        func(context.Context, *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error)
+	GetPositionsFunc        func(context.Context, *investapi.PositionsRequest) (*investapi.PositionsResponse, error)
+	GetOpsByCursorFunc      func(context.Context, *investapi.GetOperationsByCursorRequest) (*investapi.GetOperationsByCursorResponse, error)
+	GetLastPricesFunc       func(context.Context, *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error)
+	GetOrderBookFunc        func(context.Context, *investapi.GetOrderBookRequest) (*investapi.GetOrderBookResponse, error)
+	GetCandlesFunc          func(context.Context, *investapi.GetCandlesRequest) (*investapi.GetCandlesResponse, error)
+	GetTradingStatusFunc    func(context.Context, *investapi.GetTradingStatusRequest) (*investapi.GetTradingStatusResponse, error)
+	GetTradingStatusesFunc  func(context.Context, *investapi.GetTradingStatusesRequest) (*investapi.GetTradingStatusesResponse, error)
+	SharesFunc              func(context.Context, *investapi.InstrumentsRequest) (*investapi.SharesResponse, error)
+	BondsFunc               func(context.Context, *investapi.InstrumentsRequest) (*investapi.BondsResponse, error)
+	EtfsFunc                func(context.Context, *investapi.InstrumentsRequest) (*investapi.EtfsResponse, error)
+	CurrenciesFunc          func(context.Context, *investapi.InstrumentsRequest) (*investapi.CurrenciesResponse, error)
+	FuturesFunc             func(context.Context, *investapi.InstrumentsRequest) (*investapi.FuturesResponse, error)
+	FutureByFunc            func(context.Context, *investapi.InstrumentRequest) (*investapi.FutureResponse, error)
+	GetFuturesMarginFunc    func(context.Context, *investapi.GetFuturesMarginRequest) (*investapi.GetFuturesMarginResponse, error)
+	GetDividendsFunc        func(context.Context, *investapi.GetDividendsRequest) (*investapi.GetDividendsResponse, error)
+	BondByFunc              func(context.Context, *investapi.InstrumentRequest) (*investapi.BondResponse, error)
+	GetInstrumentByFunc     func(context.Context, *investapi.InstrumentRequest) (*investapi.InstrumentResponse, error)
+	FindInstrumentFunc      func(context.Context, *investapi.FindInstrumentRequest) (*investapi.FindInstrumentResponse, error)
+	GetBondCouponsFunc      func(context.Context, *investapi.GetBondCouponsRequest) (*investapi.GetBondCouponsResponse, error)
+	PostOrderFunc           func(context.Context, *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error)
+	CancelOrderFunc         func(context.Context, *investapi.CancelOrderRequest) (*investapi.CancelOrderResponse, error)
+	GetOrdersFunc           func(context.Context, *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error)
+	GetOrderStateFunc       func(context.Context, *investapi.GetOrderStateRequest) (*investapi.OrderState, error)
 
 	OpenSandboxAccountFunc func(context.Context, *investapi.OpenSandboxAccountRequest) (*investapi.OpenSandboxAccountResponse, error)
 	SandboxPayInFunc       func(context.Context, *investapi.SandboxPayInRequest) (*investapi.SandboxPayInResponse, error)
@@ -89,6 +94,13 @@ func (f *Fake) GetAccounts(ctx context.Context, r *investapi.GetAccountsRequest)
 		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetAccountsFunc not set")
 	}
 	return f.GetAccountsFunc(ctx, r)
+}
+func (f *Fake) GetMarginAttributes(ctx context.Context, r *investapi.GetMarginAttributesRequest) (*investapi.GetMarginAttributesResponse, error) {
+	f.record(ctx, "GetMarginAttributes")
+	if f.GetMarginAttributesFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetMarginAttributesFunc not set")
+	}
+	return f.GetMarginAttributesFunc(ctx, r)
 }
 func (f *Fake) GetPortfolio(ctx context.Context, r *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
 	f.record(ctx, "GetPortfolio")
@@ -173,6 +185,34 @@ func (f *Fake) Currencies(ctx context.Context, r *investapi.InstrumentsRequest) 
 		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: CurrenciesFunc not set")
 	}
 	return f.CurrenciesFunc(ctx, r)
+}
+func (f *Fake) Futures(ctx context.Context, r *investapi.InstrumentsRequest) (*investapi.FuturesResponse, error) {
+	f.record(ctx, "Futures")
+	if f.FuturesFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: FuturesFunc not set")
+	}
+	return f.FuturesFunc(ctx, r)
+}
+func (f *Fake) FutureBy(ctx context.Context, r *investapi.InstrumentRequest) (*investapi.FutureResponse, error) {
+	f.record(ctx, "FutureBy")
+	if f.FutureByFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: FutureByFunc not set")
+	}
+	return f.FutureByFunc(ctx, r)
+}
+func (f *Fake) GetFuturesMargin(ctx context.Context, r *investapi.GetFuturesMarginRequest) (*investapi.GetFuturesMarginResponse, error) {
+	f.record(ctx, "GetFuturesMargin")
+	if f.GetFuturesMarginFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetFuturesMarginFunc not set")
+	}
+	return f.GetFuturesMarginFunc(ctx, r)
+}
+func (f *Fake) GetDividends(ctx context.Context, r *investapi.GetDividendsRequest) (*investapi.GetDividendsResponse, error) {
+	f.record(ctx, "GetDividends")
+	if f.GetDividendsFunc == nil {
+		return nil, status.Errorf(codes.Unimplemented, "tinvesttest: GetDividendsFunc not set")
+	}
+	return f.GetDividendsFunc(ctx, r)
 }
 func (f *Fake) BondBy(ctx context.Context, r *investapi.InstrumentRequest) (*investapi.BondResponse, error) {
 	f.record(ctx, "BondBy")

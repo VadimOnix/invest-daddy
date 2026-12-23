@@ -9,6 +9,7 @@ import (
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest/tinvesttest"
 	investapi "github.com/russianinvestments/invest-api-go-sdk/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // TestFetchAll покрывает боевой FetchFunc: четыре последовательных вызова
@@ -76,5 +77,64 @@ func TestFetchAll(t *testing.T) {
 	bond, ok := c.Resolve("BOND")
 	if !ok || bond.Nominal != 1000 || bond.NominalCurrency != "rub" || bond.AciValue != 15.5 {
 		t.Errorf("bond nominal/aci metadata not cached: %+v", bond)
+	}
+}
+
+func TestFetchAllIncludesFutures(t *testing.T) {
+	exp := time.Date(2027, 3, 18, 18, 45, 0, 0, time.UTC)
+	f := &tinvesttest.Fake{
+		SharesFunc: func(context.Context, *investapi.InstrumentsRequest) (*investapi.SharesResponse, error) {
+			return &investapi.SharesResponse{}, nil
+		},
+		BondsFunc: func(context.Context, *investapi.InstrumentsRequest) (*investapi.BondsResponse, error) {
+			return &investapi.BondsResponse{}, nil
+		},
+		EtfsFunc: func(context.Context, *investapi.InstrumentsRequest) (*investapi.EtfsResponse, error) {
+			return &investapi.EtfsResponse{}, nil
+		},
+		CurrenciesFunc: func(context.Context, *investapi.InstrumentsRequest) (*investapi.CurrenciesResponse, error) {
+			return &investapi.CurrenciesResponse{}, nil
+		},
+		FuturesFunc: func(context.Context, *investapi.InstrumentsRequest) (*investapi.FuturesResponse, error) {
+			return &investapi.FuturesResponse{Instruments: []*investapi.Future{
+				{
+					Uid:                     "6b2805fd-9619-451f-821f-a27f8aaba3d2",
+					Figi:                    "FUTMMH700000",
+					Ticker:                  "MMH7",
+					ClassCode:               "SPBFUT",
+					Name:                    "MXI-3.27",
+					Currency:                "rub",
+					Lot:                     1,
+					BasicAsset:              "IMOEX",
+					BasicAssetSize:          &investapi.Quotation{Units: 10},
+					ExpirationDate:          timestamppb.New(exp),
+					LastTradeDate:           timestamppb.New(exp),
+					MinPriceIncrement:       &investapi.Quotation{Nano: 50_000_000},  // 0.05
+					MinPriceIncrementAmount: &investapi.Quotation{Nano: 500_000_000}, // 0.50
+					InitialMarginOnBuy:      &investapi.MoneyValue{Currency: "rub", Units: 2643, Nano: 880_000_000},
+					InitialMarginOnSell:     &investapi.MoneyValue{Currency: "rub", Units: 2643, Nano: 880_000_000},
+					ShortEnabledFlag:        true,
+				},
+			}}, nil
+		},
+	}
+	conn := f.Start(t)
+	cl := tinvest.NewClients(conn)
+	c := New(filepath.Join(t.TempDir(), "instruments.json"), 24*time.Hour, FetchAll(cl, func() string { return "ro" }))
+	if err := c.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fut, ok := c.Resolve("MMH7")
+	if !ok {
+		t.Fatal("MMH7 not resolved after FetchAll")
+	}
+	if fut.Type != "future" || fut.BasicAsset != "IMOEX" || fut.ExpirationDate != "2027-03-18" || !fut.ShortEnabled {
+		t.Fatalf("unexpected future metadata: %+v", fut)
+	}
+	if got := fut.PointValueRUB(); got != 10 {
+		t.Errorf("PointValueRUB = %v, want 10", got)
+	}
+	if fut.InitialMarginOnSell < 2643.87 || fut.InitialMarginOnSell > 2643.89 {
+		t.Errorf("InitialMarginOnSell = %v, want 2643.88", fut.InitialMarginOnSell)
 	}
 }

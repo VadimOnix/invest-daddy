@@ -17,19 +17,41 @@ import (
 )
 
 type Instrument struct {
-	UID               string  `json:"uid"`
-	FIGI              string  `json:"figi"`
-	Ticker            string  `json:"ticker"`
-	ClassCode         string  `json:"class_code"`
-	Name              string  `json:"name"`
-	Currency          string  `json:"currency"`
-	Type              string  `json:"type"` // share|bond|etf|currency
-	Lot               int32   `json:"lot"`
-	MinPriceIncrement float64 `json:"min_price_increment"`
-	Nominal           float64 `json:"nominal,omitempty"`
-	NominalCurrency   string  `json:"nominal_currency,omitempty"`
-	AciValue          float64 `json:"aci_value,omitempty"`
-	AciCurrency       string  `json:"aci_currency,omitempty"`
+	UID                     string  `json:"uid"`
+	FIGI                    string  `json:"figi"`
+	Ticker                  string  `json:"ticker"`
+	ClassCode               string  `json:"class_code"`
+	Name                    string  `json:"name"`
+	Currency                string  `json:"currency"`
+	Type                    string  `json:"type"` // share|bond|etf|currency|debt_dfa|future
+	Lot                     int32   `json:"lot"`
+	MinPriceIncrement       float64 `json:"min_price_increment"`
+	Nominal                 float64 `json:"nominal,omitempty"`
+	NominalCurrency         string  `json:"nominal_currency,omitempty"`
+	AciValue                float64 `json:"aci_value,omitempty"`
+	AciCurrency             string  `json:"aci_currency,omitempty"`
+	BasicAsset              string  `json:"basic_asset,omitempty"`
+	BasicAssetSize          float64 `json:"basic_asset_size,omitempty"`
+	ExpirationDate          string  `json:"expiration_date,omitempty"` // YYYY-MM-DD (UTC)
+	LastTradeDate           string  `json:"last_trade_date,omitempty"` // YYYY-MM-DD (UTC)
+	MinPriceIncrementAmount float64 `json:"min_price_increment_amount,omitempty"`
+	InitialMarginOnBuy      float64 `json:"initial_margin_on_buy,omitempty"`
+	InitialMarginOnSell     float64 `json:"initial_margin_on_sell,omitempty"`
+	ShortEnabled            bool    `json:"short_enabled,omitempty"`
+}
+
+// PointValueRUB возвращает рублёвую стоимость одного пункта цены инструмента.
+// Для фьючерсов FORTS равна MinPriceIncrementAmount / MinPriceIncrement
+// (например, для MXI: 0.50 / 0.05 = 10 ₽/пункт; для IMOEXF: 5.0 / 0.5 = 10 ₽/пункт).
+// Для спот-инструментов возвращает 1.
+func (in Instrument) PointValueRUB() float64 {
+	if in.Type != "future" {
+		return 1
+	}
+	if in.MinPriceIncrement > 0 && in.MinPriceIncrementAmount > 0 {
+		return in.MinPriceIncrementAmount / in.MinPriceIncrement
+	}
+	return 0
 }
 
 type FetchFunc func(ctx context.Context) ([]Instrument, error)
@@ -447,6 +469,46 @@ func FetchAll(cl *tinvest.Clients, token func() string) FetchFunc {
 			out = append(out, Instrument{UID: cu.GetUid(), FIGI: cu.GetFigi(), Ticker: cu.GetTicker(),
 				ClassCode: cu.GetClassCode(), Name: cu.GetName(), Currency: cu.GetCurrency(), Type: "currency",
 				Lot: cu.GetLot(), MinPriceIncrement: tinvest.QuotationToFloat(cu.GetMinPriceIncrement())})
+		}
+		// Best-effort подгрузка фьючерсов FORTS (SPBFUT: MXI MM*, IMOEXF и др.):
+		// используется для хеджированной дивидендной стратегии C4 и мониторинга ГО.
+		// Ошибка/Unimplemented не ломает базовый спотовый справочник.
+		if futs, ferr := cl.Instruments.Futures(ctx, req); ferr == nil && futs != nil {
+			for _, f := range futs.GetInstruments() {
+				if f.GetUid() == "" {
+					continue
+				}
+				lot := f.GetLot()
+				if lot <= 0 {
+					lot = 1
+				}
+				var expDate, lastTrade string
+				if ts := f.GetExpirationDate(); ts != nil && ts.IsValid() {
+					expDate = ts.AsTime().UTC().Format(time.DateOnly)
+				}
+				if ts := f.GetLastTradeDate(); ts != nil && ts.IsValid() {
+					lastTrade = ts.AsTime().UTC().Format(time.DateOnly)
+				}
+				out = append(out, Instrument{
+					UID:                     f.GetUid(),
+					FIGI:                    f.GetFigi(),
+					Ticker:                  f.GetTicker(),
+					ClassCode:               f.GetClassCode(),
+					Name:                    f.GetName(),
+					Currency:                f.GetCurrency(),
+					Type:                    "future",
+					Lot:                     lot,
+					MinPriceIncrement:       tinvest.QuotationToFloat(f.GetMinPriceIncrement()),
+					BasicAsset:              f.GetBasicAsset(),
+					BasicAssetSize:          tinvest.QuotationToFloat(f.GetBasicAssetSize()),
+					ExpirationDate:          expDate,
+					LastTradeDate:           lastTrade,
+					MinPriceIncrementAmount: tinvest.QuotationToFloat(f.GetMinPriceIncrementAmount()),
+					InitialMarginOnBuy:      tinvest.MoneyToFloat(f.GetInitialMarginOnBuy()),
+					InitialMarginOnSell:     tinvest.MoneyToFloat(f.GetInitialMarginOnSell()),
+					ShortEnabled:            f.GetShortEnabledFlag(),
+				})
+			}
 		}
 		// Best-effort подгрузка смарт-контрактов ЦФА (class=DFA / debt_dfa):
 		// у T-Invest нет отдельного bulk-метода Dfas(), поэтому опрашиваем FindInstrument("NDM_").

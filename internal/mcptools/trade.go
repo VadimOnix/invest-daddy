@@ -92,7 +92,11 @@ func directionEnum(direction string) investapi.OrderDirection {
 // меньше, чем кажется"), точная семантика поля подтверждается в песочнице
 // на этапе 0.
 func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Snapshot, error) {
-	snap := risk.Snapshot{PositionValueRUB: map[string]float64{}, PositionLots: map[string]int64{}}
+	snap := risk.Snapshot{
+		PositionValueRUB: map[string]float64{},
+		PositionLots:     map[string]int64{},
+		FutureLots:       map[string]int64{},
+	}
 
 	pf, err := h.CL.Operations.GetPortfolio(h.roCtx(ctx),
 		&investapi.PortfolioRequest{AccountId: accountID, Currency: investapi.PortfolioRequest_RUB.Enum()})
@@ -128,10 +132,24 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 		}
 		val := qty*cur + qty*nkd
 		if !isRUBCashPosition(p) && !strings.EqualFold(p.GetInstrumentType(), "currency") {
-			snap.PositionValueRUB[p.GetInstrumentUid()] += val
+			inst, hasInst := h.resolveInstrument(ctx, p.GetInstrumentUid())
+			if strings.EqualFold(p.GetInstrumentType(), "futures") || (hasInst && inst.Type == "future") {
+				ptVal := 1.0
+				if hasInst && inst.PointValueRUB() > 0 {
+					ptVal = inst.PointValueRUB()
+				}
+				if qty < 0 {
+					snap.FutureShortNotionalRUB += math.Abs(qty) * cur * ptVal
+				}
+			} else {
+				snap.PositionValueRUB[p.GetInstrumentUid()] += val
+				if (strings.EqualFold(p.GetInstrumentType(), "share") || (hasInst && inst.Type == "share")) && val > 0 {
+					snap.SpotShareValueRUB += val
+				}
+			}
 			blocked := int64(math.Round(tinvest.QuotationToFloat(p.GetBlockedLots())))
 			tot := int64(math.Round(qty))
-			if inst, ok := h.resolveInstrument(ctx, p.GetInstrumentUid()); ok && inst.Lot > 0 {
+			if hasInst && inst.Lot > 0 {
 				tot = tot / int64(inst.Lot)
 			}
 			avail := tot - blocked
@@ -188,6 +206,11 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 				continue // без известной лотности позицию в лоты не пересчитать — пропускаем, а не гадаем
 			}
 			snap.PositionLots[s.GetInstrumentUid()] = s.GetBalance() / int64(inst.Lot)
+		}
+		for _, fp := range pos.GetFutures() {
+			if fp.GetInstrumentUid() != "" {
+				snap.FutureLots[fp.GetInstrumentUid()] = fp.GetBalance()
+			}
 		}
 	}
 
