@@ -13,7 +13,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go vet ./...
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Vet, race tests, build all commands, Python tests and repository invariants
+        run: make verify
       - run: go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
-      - run: go test -race -count=1 ./...
-      - run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" ./cmd/tinvest-mcp ./cmd/sandbox-bootstrap

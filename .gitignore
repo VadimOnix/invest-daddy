@@ -36,6 +36,9 @@ data/
 __pycache__/
 *.py[cod]
 
+# Local LSP / IDE agent caches
+.serena/
+
 # Editor/IDE
 # .idea/
 # .vscode/

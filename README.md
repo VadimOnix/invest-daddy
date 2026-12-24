@@ -1,7 +1,15 @@
 # invest-daddy
 
 MCP-сервер для T-Invest API: чтение портфелей + лимитная торговля строго на одном
-экспериментальном счёте. Все риск-лимиты — в коде сервера, не в промпте.
+экспериментальном счёте (плюс изолированный контур ЦФА и плагин Bybit V5). Все
+риск-лимиты — в коде сервера, не в промпте.
+
+## Навигация для разработчиков и ИИ-агентов
+
+- [`AGENTS.md`](AGENTS.md) — правила работы в репозитории, инварианты безопасности и команды проверки (`make doctor`, `make verify`).
+- [`docs/architecture.md`](docs/architecture.md) — карта бинарников, пакетов `internal/*`, торгового пайплайна и всех MCP-инструментов.
+- [`docs/remote-mcp-and-nas.md`](docs/remote-mcp-and-nas.md) — фактический продакшн на NAS `asustore` (`192.168.30.104:18080`), SSH-туннель `secure_mcp.py`, `mcp_cli.py`, kill-switch и обновление контейнера.
+- [`docs/dividend-strategy-analysis.md`](docs/dividend-strategy-analysis.md) и [`docs/superior-strategy-analysis.md`](docs/superior-strategy-analysis.md) — исследования дивидендных и хеджированных стратегий MOEX (`C4 Post`, `P5 Post`).
 
 ## Запуск
 
@@ -24,7 +32,10 @@ MCP-эндпоинт: `http://127.0.0.1:8080/mcp`, заголовок `Authoriza
 `get_candles` (`1m`/`5m`/`15m`/`1h`/`1d` + сессионный `VWAP`, `EMA9/21/50`, `RSI14`, `ATR14`, `VolumeRatio`),
 `get_market_status` (фаза сессии MOEX по `Europe/Moscow`, окна входа/EOD и `NORMAL_TRADING`),
 `scan_intraday_signals` (полный скан `STOP_LOSS`, `TIME_STOP_EOD`, `TAKE_PROFIT`, `STALE_ORDER`, `TIME_STOP`, `BUY_CANDIDATE`, `CASH_PARK`),
-`scan_dfa_signals` (сканер доходности смарт-контрактов ЦФА «Цифрового счёта»: расчёт встроенного НКД «грязной цены», чистой `Net YTM` после `0.20%` комиссии, `DFA_SNIPE_BUY`, `DFA_PASSIVE_BUY`, `DFA_STALE_ORDER` перед ночными купонными отсечками и `DFA_DISTRESS_ALERT`).
+`scan_dfa_signals` (сканер доходности смарт-контрактов ЦФА «Цифрового счёта»: расчёт встроенного НКД «грязной цены», чистой `Net YTM` после `0.20%` комиссии, `DFA_SNIPE_BUY`, `DFA_PASSIVE_BUY`, `DFA_STALE_ORDER` перед ночными купонными отсечками и `DFA_DISTRESS_ALERT`),
+`get_futures_margin`, `record_dividend_event`, `scan_dividend_signals`, `dividend_paper_step` (FORTS-фьючерсы `MXI`/`IMOEXF`, теневой журнал дивидендных событий и 8 параллельных paper-портфелей `C4 Post` / `P5 Post`).
+
+Локальная пофазная CLI-утилита ребалансировки: `cmd/rebalance-29dec` (`--dry-run` по умолчанию, лимитные заявки по глубине стакана, `UsersService/CurrencyTransfer` и локальный аудит).
 
 Торговля (`ALLOWED_TRADE_ACCOUNT_ID` и опциональный изолированный `ALLOWED_DFA_ACCOUNT_ID`): `post_limit_order`
 (только лимитные заявки; `lots` — лоты, не штуки; `idempotency_key` возвращается и
@@ -74,8 +85,10 @@ Kill switch: `touch $KILL_SWITCH_FILE` — торговля (включая `pos
 
 ## Деплой
 
-Через Coolify из образа `ghcr.io/vadimonix/invest-daddy` (GitHub Actions собирает его
-на пуш тега) — см. `docs/deploy-coolify.md`. Ниже — альтернативный путь: голый бинарник
+Фактический боевой сервер развёрнут на домашнем NAS `asustore` (`192.168.30.104:18080`, `/volume1/Docker/invest-daddy/`) — см. [`docs/remote-mcp-and-nas.md`](docs/remote-mcp-and-nas.md).
+
+Альтернативный облачный путь — через Coolify из образа `ghcr.io/vadimonix/invest-daddy` (GitHub Actions собирает его
+на пуш тега) — см. [`docs/deploy-coolify.md`](docs/deploy-coolify.md). Ниже — альтернативный путь: голый бинарник
 под systemd.
 
 Сборка: `CGO_ENABLED=0` (статический бинарник), см. `Makefile`.
