@@ -82,6 +82,7 @@ guardAccount → проверка параметров, UID и ключа → lo
 | `/dividend/check` | GET/HEAD, Bearer | `CheckDividendSignals`, предварительная проверка `C4 Post` (дивиденды + `MXI` хедж + `SBFR`) |
 | `/dfa/check` | GET/HEAD, Bearer | `CheckDFASignals`, предварительная проверка ЦФА |
 | `/bybit/signals/check` | GET/HEAD, Bearer | `CheckBybitSignals`, скан стратегии без исполнения |
+| `/autopilot/status` | GET/HEAD, Bearer | Статус встроенного 24/7 автопилота ([internal/autopilot](../internal/autopilot/runner.go)): `C4 Post`, `ЦФА`, `Bybit`, алерты и последние действия |
 
 У маршрутов проверки сигналов отключённый клиент даёт HTTP 404, ошибка сканера — 502. [mcp_cli.py](../scripts/orca-bot/mcp_cli.py) возвращает код 0 при успехе, 1 при `MCPCLIError`, 2 при ошибке инструмента. При коде 2 проверяйте поле `result`, чтобы сохранить ключ заявки.
 

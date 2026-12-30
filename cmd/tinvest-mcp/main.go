@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/VadimOnix/invest-daddy/internal/autopilot"
 	"github.com/VadimOnix/invest-daddy/internal/bybitapp"
 	"github.com/VadimOnix/invest-daddy/internal/config"
 	"github.com/VadimOnix/invest-daddy/internal/dividend"
@@ -123,6 +124,16 @@ func main() {
 		}()
 	}
 
+	ap := autopilot.New(cfg, h, bybitRT)
+	h.AutopilotStatus = func() any { return ap.Status() }
+	if ap.Enabled() {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			ap.Run(ctx)
+		}()
+	}
+
 	// Ротация audit.jsonl внешним logrotate: SIGHUP переоткрывает файл по пути.
 	hupCh := make(chan os.Signal, 1)
 	signal.Notify(hupCh, syscall.SIGHUP)
@@ -160,10 +171,11 @@ func main() {
 		h.WaitIdle(shutdownCtx)
 	}()
 
-	log.Printf("tinvest-mcp %s listening on %s (tinvest=%v sandbox=%v mode=%s dfa=%v | bybit=%v env=%s mode=%s)",
+	log.Printf("tinvest-mcp %s listening on %s (tinvest=%v sandbox=%v mode=%s dfa=%v | bybit=%v env=%s mode=%s | autopilot=div:%v,dfa:%v,bybit:%v,dry:%v)",
 		server.Version, cfg.ListenAddr,
 		cfg.TInvestEnabled, cfg.Sandbox, cfg.Mode(), cfg.DFATradingEnabled,
-		cfg.Bybit.Enabled, cfg.Bybit.Env, cfg.Bybit.Mode())
+		cfg.Bybit.Enabled, cfg.Bybit.Env, cfg.Bybit.Mode(),
+		cfg.DividendAutopilotEnabled, cfg.DFAAutopilotEnabled, cfg.BybitAutopilotEnabled, cfg.AutopilotDryRun)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

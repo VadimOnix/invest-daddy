@@ -48,8 +48,9 @@ PY="/opt/homebrew/bin/python3"
 SCRIPT="/Users/vadimkorolev/Documents/GitHub/invest-daddy/scripts/orca-bot/mcp_cli.py"
 ENVF="/Users/vadimkorolev/Documents/GitHub/invest-daddy/.env"
 
-# Общий статус обоих контуров и лимитов
+# Общий статус обоих контуров, автопилота NAS и лимитов
 "$PY" "$SCRIPT" --env-file "$ENVF" trading-status
+"$PY" "$SCRIPT" --env-file "$ENVF" autopilot-status
 
 # --- Контур А: «ИИ Торговля» (2306508045, C4 Post Дивиденды + MXI хедж + SBFR) ---
 "$PY" "$SCRIPT" --env-file "$ENVF" dividend-check

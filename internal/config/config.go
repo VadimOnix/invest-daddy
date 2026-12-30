@@ -116,6 +116,18 @@ type Config struct {
 	AuditLogFile string
 	AppName      string
 
+	// Встроенный автономный 24/7 автопилот внутри tinvest-mcp (работает на NAS без Mac/Orca).
+	// По умолчанию всё отключено (fail-closed).
+	DividendAutopilotEnabled     bool
+	DividendAutopilotIntervalSec int
+	DividendAutopilotMaxSpreadBps float64
+	DFAAutopilotEnabled          bool
+	DFAAutopilotIntervalSec      int
+	BybitAutopilotEnabled        bool
+	BybitAutopilotIntervalSec    int
+	AutopilotDryRun              bool
+	AutopilotLogFile             string
+
 	TInvestEnabled bool
 	Bybit          BybitConfig
 }
@@ -170,6 +182,44 @@ func Load(getenv func(string) string) (*Config, error) {
 		DFAWhitelist:          map[string]struct{}{},
 	}
 	c.Endpoint = get("TINVEST_ENDPOINT", map[bool]string{true: sandboxEndpoint, false: prodEndpoint}[c.Sandbox])
+
+	if c.DividendAutopilotEnabled, err = parseBool(getenv("DIVIDEND_AUTOPILOT_ENABLED"), "DIVIDEND_AUTOPILOT_ENABLED", false); err != nil {
+		return nil, err
+	}
+	if c.DividendAutopilotIntervalSec, err = strconv.Atoi(get("DIVIDEND_AUTOPILOT_INTERVAL_SEC", "300")); err != nil {
+		return nil, fmt.Errorf("DIVIDEND_AUTOPILOT_INTERVAL_SEC: %w", err)
+	}
+	if c.DividendAutopilotMaxSpreadBps, err = parseFloat(get("DIVIDEND_AUTOPILOT_MAX_SPREAD_BPS", "15.0"), "DIVIDEND_AUTOPILOT_MAX_SPREAD_BPS"); err != nil {
+		return nil, err
+	}
+	if c.DFAAutopilotEnabled, err = parseBool(getenv("DFA_AUTOPILOT_ENABLED"), "DFA_AUTOPILOT_ENABLED", false); err != nil {
+		return nil, err
+	}
+	if c.DFAAutopilotIntervalSec, err = strconv.Atoi(get("DFA_AUTOPILOT_INTERVAL_SEC", "600")); err != nil {
+		return nil, fmt.Errorf("DFA_AUTOPILOT_INTERVAL_SEC: %w", err)
+	}
+	if c.BybitAutopilotEnabled, err = parseBool(getenv("BYBIT_AUTOPILOT_ENABLED"), "BYBIT_AUTOPILOT_ENABLED", false); err != nil {
+		return nil, err
+	}
+	if c.BybitAutopilotIntervalSec, err = strconv.Atoi(get("BYBIT_AUTOPILOT_INTERVAL_SEC", "900")); err != nil {
+		return nil, fmt.Errorf("BYBIT_AUTOPILOT_INTERVAL_SEC: %w", err)
+	}
+	if c.AutopilotDryRun, err = parseBool(getenv("AUTOPILOT_DRY_RUN"), "AUTOPILOT_DRY_RUN", false); err != nil {
+		return nil, err
+	}
+	c.AutopilotLogFile = get("AUTOPILOT_LOG_FILE", "./data/autopilot.jsonl")
+	if c.DividendAutopilotIntervalSec < 30 || c.DividendAutopilotIntervalSec > 3600 {
+		return nil, fmt.Errorf("DIVIDEND_AUTOPILOT_INTERVAL_SEC must be in [30, 3600], got %d", c.DividendAutopilotIntervalSec)
+	}
+	if !(c.DividendAutopilotMaxSpreadBps > 0 && c.DividendAutopilotMaxSpreadBps <= 200) {
+		return nil, fmt.Errorf("DIVIDEND_AUTOPILOT_MAX_SPREAD_BPS must be in (0, 200], got %v", c.DividendAutopilotMaxSpreadBps)
+	}
+	if c.DFAAutopilotIntervalSec < 30 || c.DFAAutopilotIntervalSec > 3600 {
+		return nil, fmt.Errorf("DFA_AUTOPILOT_INTERVAL_SEC must be in [30, 3600], got %d", c.DFAAutopilotIntervalSec)
+	}
+	if c.BybitAutopilotIntervalSec < 60 || c.BybitAutopilotIntervalSec > 7200 {
+		return nil, fmt.Errorf("BYBIT_AUTOPILOT_INTERVAL_SEC must be in [60, 7200], got %d", c.BybitAutopilotIntervalSec)
+	}
 
 	for _, item := range strings.Split(getenv("INSTRUMENT_WHITELIST"), ",") {
 		if s := strings.TrimSpace(item); s != "" {

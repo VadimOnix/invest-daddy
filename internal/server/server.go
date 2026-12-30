@@ -62,6 +62,7 @@ func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 	mux.Handle("/dividend/check", Auth(cfg.MCPSecret, dividendCheckHandler(cfg, h)))
 	mux.Handle("/dfa/check", Auth(cfg.MCPSecret, dfaCheckHandler(cfg, h)))
 	mux.Handle("/bybit/signals/check", Auth(cfg.MCPSecret, bybitSignalsCheckHandler(cfg, h)))
+	mux.Handle("/autopilot/status", Auth(cfg.MCPSecret, autopilotStatusHandler(h)))
 	// /healthz — намеренно БЕЗ Auth: контейнерные healthcheck'и (Docker/Coolify)
 	// не имеют доступа к MCP_SECRET. Тело ответа не должно нести ничего из cfg.
 	mux.HandleFunc("/healthz", healthz)

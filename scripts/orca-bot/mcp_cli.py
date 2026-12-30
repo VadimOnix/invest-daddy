@@ -407,6 +407,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("signals-check", parents=[common], help="GET /signals/check (Bearer MCP_SECRET)")
     sub.add_parser("dividend-check", parents=[common], help="GET /dividend/check (Bearer MCP_SECRET)")
     sub.add_parser("dfa-check", parents=[common], help="GET /dfa/check (Bearer MCP_SECRET)")
+    sub.add_parser("autopilot-status", parents=[common], help="GET /autopilot/status (Bearer MCP_SECRET)")
     sub.add_parser("tools", parents=[common], help="List available MCP tools (tools/list)")
 
     p_call = sub.add_parser("call", parents=[common], help="Invoke an arbitrary MCP tool by name")
@@ -621,6 +622,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         if args.cmd == "dfa-check":
             emit_json(client.get_json("/dfa/check", auth=True), compact=args.compact)
+            return 0
+        if args.cmd == "autopilot-status":
+            emit_json(client.get_json("/autopilot/status", auth=True), compact=args.compact)
             return 0
         if args.cmd == "tools":
             client.initialize()

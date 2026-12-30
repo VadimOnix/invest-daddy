@@ -26,6 +26,7 @@ COPY --from=build --chown=65532:65532 /out/data /data
 ENV LISTEN_ADDR=0.0.0.0:8080 \
     CACHE_DIR=/data \
     AUDIT_LOG_FILE=/data/audit.jsonl \
+    AUTOPILOT_LOG_FILE=/data/autopilot.jsonl \
     KILL_SWITCH_FILE=/data/killswitch \
     BYBIT_AUDIT_LOG_FILE=/data/bybit_audit.jsonl \
     BYBIT_KILL_SWITCH_FILE=/data/bybit_killswitch

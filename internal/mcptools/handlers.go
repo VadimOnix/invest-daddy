@@ -29,9 +29,10 @@ type Handlers struct {
 	Cache      *instruments.Cache
 	Risk       *risk.Engine
 	Bybit      *BybitHandlers
-	DivJournal *dividend.JournalStore
-	DivPaper   *dividend.PaperStore
-	Now        func() time.Time // опциональные часы для детерминированных тестов; nil -> time.Now
+	DivJournal      *dividend.JournalStore
+	DivPaper        *dividend.PaperStore
+	AutopilotStatus func() any       // опциональный поставщик статуса встроенного 24/7 автопилота
+	Now             func() time.Time // опциональные часы для детерминированных тестов; nil -> time.Now
 
 	tradeOnce sync.Once
 	tradeSem  chan struct{}
