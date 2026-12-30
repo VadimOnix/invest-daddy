@@ -2,6 +2,7 @@ package mcptools
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -93,13 +94,22 @@ func TestDividendAndFuturesMCPTools(t *testing.T) {
 	cl := tinvest.NewClients(conn)
 
 	cache := instruments.New(filepath.Join(dir, "inst.json"), 24*time.Hour, func(context.Context) ([]instruments.Instrument, error) {
-		return []instruments.Instrument{
-			{UID: "uid-sber", Ticker: "SBER", ClassCode: "TQBR", Currency: "rub", Type: "share", Lot: 1, MinPriceIncrement: 0.01},
-			{UID: "uid-mmh7", Ticker: "MMH7", ClassCode: "SPBFUT", Currency: "rub", Type: "future", Lot: 1, BasicAsset: "IMOEX", ExpirationDate: "2027-03-18", MinPriceIncrement: 0.05, MinPriceIncrementAmount: 0.50, InitialMarginOnSell: 2643.88, ShortEnabled: true},
-			{UID: "d608ce11-401c-4052-9aba-c72d61146337", Ticker: "SBFR", ClassCode: "TQBR", Currency: "rub", Type: "etf", Lot: 1, MinPriceIncrement: 0.002},
-			{UID: "a240edc6-a605-44b3-9801-37b9f7c3d1ff", Ticker: "LQDT", ClassCode: "SPBRU", Currency: "rub", Type: "etf", Lot: 1, MinPriceIncrement: 0.0001},
-			{UID: "498ec3ff-ef27-4729-9703-a5aac48d5789", Ticker: "TMON@", ClassCode: "SPBRU", Currency: "rub", Type: "etf", Lot: 1, MinPriceIncrement: 0.01},
-		}, nil
+		list := make([]instruments.Instrument, 0, 160)
+		// Регрессия: 150 фьючерсов раньше по алфавиту не должны вытеснять MMH7 за limit=100!
+		for i := 0; i < 150; i++ {
+			list = append(list, instruments.Instrument{
+				UID: fmt.Sprintf("uid-aa-%03d", i), Ticker: fmt.Sprintf("AA%02d", i), ClassCode: "SPBFUT",
+				Currency: "rub", Type: "future", Lot: 1, BasicAsset: "OTHER", ExpirationDate: "2027-03-18",
+			})
+		}
+		list = append(list,
+			instruments.Instrument{UID: "uid-sber", Ticker: "SBER", ClassCode: "TQBR", Currency: "rub", Type: "share", Lot: 1, MinPriceIncrement: 0.01},
+			instruments.Instrument{UID: "uid-mmh7", Ticker: "MMH7", ClassCode: "SPBFUT", Currency: "rub", Type: "future", Lot: 1, BasicAsset: "Индекс московской биржи", ExpirationDate: "2027-03-18", MinPriceIncrement: 0.05, MinPriceIncrementAmount: 0.50, InitialMarginOnSell: 2643.88, ShortEnabled: true},
+			instruments.Instrument{UID: "d608ce11-401c-4052-9aba-c72d61146337", Ticker: "SBFR", ClassCode: "TQBR", Currency: "rub", Type: "etf", Lot: 1, MinPriceIncrement: 0.002},
+			instruments.Instrument{UID: "a240edc6-a605-44b3-9801-37b9f7c3d1ff", Ticker: "LQDT", ClassCode: "SPBRU", Currency: "rub", Type: "etf", Lot: 1, MinPriceIncrement: 0.0001},
+			instruments.Instrument{UID: "498ec3ff-ef27-4729-9703-a5aac48d5789", Ticker: "TMON@", ClassCode: "SPBRU", Currency: "rub", Type: "etf", Lot: 1, MinPriceIncrement: 0.01},
+		)
+		return list, nil
 	})
 	journal, err := dividend.OpenJournal(filepath.Join(dir, "journal.json"))
 	if err != nil {
@@ -173,5 +183,14 @@ func TestDividendAndFuturesMCPTools(t *testing.T) {
 		if pf.Name == "P5_POST_50K" && pf.OpenPairs != 1 {
 			t.Errorf("P5_POST_50K expected 1 open pair, got %+v", pf)
 		}
+	}
+
+	// 5. sync_broker_dividends идемпотентно сверяет существующее событие, не перетирая AnnouncementDate.
+	_, syncOut, err := h.SyncBrokerDividends(context.Background(), nil, SyncBrokerDividendsIn{Tickers: []string{"SBER"}})
+	if err != nil {
+		t.Fatalf("SyncBrokerDividends failed: %v", err)
+	}
+	if syncOut.CheckedShares != 1 || syncOut.Unchanged != 1 || syncOut.Mismatches != 0 {
+		t.Fatalf("unexpected SyncBrokerDividends result: %+v", syncOut)
 	}
 }

@@ -398,6 +398,14 @@ func (s *JournalStore) RecordRejection(rej RejectedSignal, now time.Time) error 
 	return s.saveLocked(now.UTC().Format(time.RFC3339))
 }
 
+// Get возвращает событие по его детерминированному ID (TICKER:RECORD_DATE).
+func (s *JournalStore) Get(id string) (Event, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ev, ok := s.events[id]
+	return ev, ok
+}
+
 // List возвращает отсортированную копию всех событий журнала.
 func (s *JournalStore) List() []Event {
 	s.mu.RLock()

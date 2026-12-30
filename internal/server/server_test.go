@@ -235,7 +235,7 @@ func TestToolsListExposesNewToolsAndAnnotations(t *testing.T) {
 	raw, _ := io.ReadAll(resp.Body)
 	s := string(raw)
 
-	for _, name := range []string{"search_instruments", "get_order_book", "get_trading_status", "get_candles", "get_market_status", "scan_intraday_signals", "get_futures_margin", "record_dividend_event", "scan_dividend_signals", "dividend_paper_step"} {
+	for _, name := range []string{"search_instruments", "get_order_book", "get_trading_status", "get_candles", "get_market_status", "scan_intraday_signals", "get_futures_margin", "record_dividend_event", "sync_broker_dividends", "scan_dividend_signals", "dividend_paper_step"} {
 		if !strings.Contains(s, `"`+name+`"`) {
 			t.Errorf("expected tool %q in tools/list, got: %s", name, s)
 		}
@@ -493,5 +493,36 @@ func TestDFACheckEndpointAuthAndJSON(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"ok":true`) || !strings.Contains(string(raw), `"signals":[]`) {
 		t.Fatalf("unexpected /dfa/check JSON: %s", raw)
+	}
+}
+
+func TestDividendCheckEndpointAuthAndJSON(t *testing.T) {
+	ts := httptest.NewServer(testHandler(t))
+	defer ts.Close()
+
+	// Без Bearer-токена /dividend/check обязан вернуть 401 Unauthorized.
+	unauthResp, err := http.Get(ts.URL + "/dividend/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /dividend/check without auth: got %d, want 401", unauthResp.StatusCode)
+	}
+
+	// С валидным Bearer-токеном возвращает чистый JSON 200 OK с не-null actions:[] и reasons:[].
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/dividend/check", nil)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dividend/check with auth: got %d (%s)", resp.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), `"ok":true`) || !strings.Contains(string(raw), `"actions":[]`) || strings.Contains(string(raw), `"actions":null`) {
+		t.Fatalf("unexpected /dividend/check JSON: %s", raw)
 	}
 }

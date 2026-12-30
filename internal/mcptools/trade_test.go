@@ -1234,3 +1234,117 @@ func TestDFASmartAccount_GetPositions50004Fallback_ZeroPriceRUB_AndPostLimitOrde
 		t.Fatalf("unexpected PostLimitOrder output: %+v", ordOut)
 	}
 }
+
+func TestPostLimitOrderFutureUsesPriceTypePointAndRefreshesMargin(t *testing.T) {
+	const acc = "2306508045"
+	const uidSber = "uid-sber"
+	const uidMMH7 = "uid-mmh7"
+
+	var capturedReq *investapi.PostOrderRequest
+	var marginRefreshed bool
+
+	f := &tinvesttest.Fake{
+		GetPortfolioFunc: func(_ context.Context, _ *investapi.PortfolioRequest) (*investapi.PortfolioResponse, error) {
+			return &investapi.PortfolioResponse{
+				TotalAmountPortfolio: money("rub", 600_000),
+				Positions: []*investapi.PortfolioPosition{
+					{
+						InstrumentUid:  uidSber,
+						Ticker:         "SBER",
+						InstrumentType: "share",
+						Quantity:       tinvest.FloatToQuotation(300),
+						CurrentPrice:   money("rub", 300),
+					},
+					{
+						InstrumentUid:  uidMMH7,
+						Ticker:         "MMH7",
+						InstrumentType: "futures",
+						Quantity:       tinvest.FloatToQuotation(-2),
+						CurrentPrice:   money("pt", 2220), // валюта "pt" не должна отбрасываться в buildSnapshot!
+					},
+				},
+			}, nil
+		},
+		GetPositionsFunc: func(_ context.Context, _ *investapi.PositionsRequest) (*investapi.PositionsResponse, error) {
+			return &investapi.PositionsResponse{
+				Money:      []*investapi.MoneyValue{money("rub", 90_000)},
+				Securities: []*investapi.PositionsSecurities{{InstrumentUid: uidSber, Balance: 300}},
+				Futures:    []*investapi.PositionsFutures{{InstrumentUid: uidMMH7, Balance: -2}},
+			}, nil
+		},
+		GetOrdersFunc: func(_ context.Context, _ *investapi.GetOrdersRequest) (*investapi.GetOrdersResponse, error) {
+			return &investapi.GetOrdersResponse{}, nil
+		},
+		GetLastPricesFunc: func(_ context.Context, r *investapi.GetLastPricesRequest) (*investapi.GetLastPricesResponse, error) {
+			return &investapi.GetLastPricesResponse{
+				LastPrices: []*investapi.LastPrice{{InstrumentUid: uidMMH7, Price: tinvest.FloatToQuotation(2220)}},
+			}, nil
+		},
+		GetFuturesMarginFunc: func(_ context.Context, r *investapi.GetFuturesMarginRequest) (*investapi.GetFuturesMarginResponse, error) {
+			marginRefreshed = true
+			return &investapi.GetFuturesMarginResponse{
+				InitialMarginOnBuy:      money("rub", 2661.43),
+				InitialMarginOnSell:     money("rub", 2661.43),
+				MinPriceIncrement:       tinvest.FloatToQuotation(0.05),
+				MinPriceIncrementAmount: tinvest.FloatToQuotation(0.50),
+			}, nil
+		},
+		PostOrderFunc: func(_ context.Context, r *investapi.PostOrderRequest) (*investapi.PostOrderResponse, error) {
+			capturedReq = r
+			return &investapi.PostOrderResponse{
+				OrderId:               "fut-ord-1",
+				ExecutionReportStatus: investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_NEW,
+				LotsRequested:         r.GetQuantity(),
+			}, nil
+		},
+	}
+
+	h, _, _ := tradeDepsWithEnv(t, f, map[string]string{
+		"ALLOWED_TRADE_ACCOUNT_ID": acc,
+		"TRADING_ENABLED":          "true",
+		"ALLOW_HEDGED_FUTURES":     "true",
+		"INSTRUMENT_WHITELIST":     uidSber + "," + uidMMH7,
+		"MAX_ORDER_RUB":            "150000",
+		"MAX_TURNOVER_PER_DAY":     "1500000",
+		"MAX_ORDERS_PER_DAY":       "32",
+	})
+	h.Cache = instruments.New(filepath.Join(t.TempDir(), "inst.json"), 24*time.Hour, func(context.Context) ([]instruments.Instrument, error) {
+		return []instruments.Instrument{
+			{UID: uidSber, Ticker: "SBER", ClassCode: "TQBR", Currency: "rub", Type: "share", Lot: 1, MinPriceIncrement: 0.01},
+			{UID: uidMMH7, Ticker: "MMH7", ClassCode: "SPBFUT", Currency: "rub", Type: "future", Lot: 1, BasicAsset: "Индекс московской биржи", ExpirationDate: "2099-03-19", MinPriceIncrement: 0.05, MinPriceIncrementAmount: 0.50},
+		}, nil
+	})
+
+	// 1. GetPositions должен отдавать открытые фьючерсы в поле Futures.
+	_, posOut, err := h.GetPositions(context.Background(), nil, GetPositionsIn{AccountID: acc})
+	if err != nil {
+		t.Fatalf("GetPositions failed: %v", err)
+	}
+	if len(posOut.Futures) != 1 || posOut.Futures[0].Ticker != "MMH7" || posOut.Futures[0].Balance != -2 {
+		t.Fatalf("expected MMH7 in GetPositions.Futures, got %+v", posOut.Futures)
+	}
+
+	// 2. Попытка продать SBER до закрытия шорта MMH7 должна блокироваться (подтверждает, что currency="pt" учтён в FutureShortNotionalRUB!).
+	if _, _, err := h.PostLimitOrder(context.Background(), nil, PostLimitOrderIn{
+		AccountID: acc, InstrumentID: uidSber, Lots: 200, Price: 300.00, Direction: "sell",
+	}); !errors.Is(err, risk.ErrSpotHedgeLocked) {
+		t.Fatalf("expected ErrSpotHedgeLocked when short MMH7 has currency=pt, got %v", err)
+	}
+
+	// 3. Добор ещё 2 контрактов шорта MMH7: должен вызвать GetFuturesMargin и передать PRICE_TYPE_POINT!
+	_, out, err := h.PostLimitOrder(context.Background(), nil, PostLimitOrderIn{
+		AccountID: acc, InstrumentID: uidMMH7, Lots: 2, Price: 2220.05, Direction: "sell",
+	})
+	if err != nil {
+		t.Fatalf("PostLimitOrder future sell failed: %v", err)
+	}
+	if !marginRefreshed {
+		t.Fatal("expected GetFuturesMargin refresh before future CheckOrder")
+	}
+	if capturedReq == nil || capturedReq.GetPriceType() != investapi.PriceType_PRICE_TYPE_POINT {
+		t.Fatalf("expected PRICE_TYPE_POINT for future order, got %v", capturedReq.GetPriceType())
+	}
+	if out.OrderID != "fut-ord-1" {
+		t.Fatalf("unexpected order out: %+v", out)
+	}
+}

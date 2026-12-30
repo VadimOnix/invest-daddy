@@ -15,6 +15,7 @@ import (
 
 	"github.com/VadimOnix/invest-daddy/internal/dividend"
 	"github.com/VadimOnix/invest-daddy/internal/instruments"
+	"github.com/VadimOnix/invest-daddy/internal/signals"
 	"github.com/VadimOnix/invest-daddy/internal/tinvest"
 )
 
@@ -107,6 +108,15 @@ type GetFuturesMarginOut struct {
 	Contracts      []FutureMarginInfo `json:"contracts"`
 }
 
+func (h *Handlers) listMXIFutures(includePerp bool) []instruments.Instrument {
+	return h.Cache.Search("", "future", func(in instruments.Instrument) bool {
+		if dividend.IsMXIContract(in) {
+			return true
+		}
+		return includePerp && strings.EqualFold(in.Ticker, "IMOEXF")
+	}, 100)
+}
+
 // GetFuturesMargin запрашивает актуальное ГО и шаг цены FORTS-фьючерсов через RO-токен.
 func (h *Handlers) GetFuturesMargin(ctx context.Context, _ *mcp.CallToolRequest, in GetFuturesMarginIn) (*mcp.CallToolResult, GetFuturesMarginOut, error) {
 	if err := h.Cache.Ensure(ctx); err != nil {
@@ -115,7 +125,7 @@ func (h *Handlers) GetFuturesMargin(ctx context.Context, _ *mcp.CallToolRequest,
 	now := h.now()
 	opts := h.evalDividendOpts()
 
-	allFuts := h.Cache.Search("", "future", nil, 100)
+	allFuts := h.listMXIFutures(true)
 	frontMXI, hasFront := dividend.PickFrontMXI(now, allFuts, opts.MinExpiryDays)
 
 	var targets []instruments.Instrument
@@ -440,6 +450,11 @@ func (h *Handlers) ScanDividendSignals(ctx context.Context, _ *mcp.CallToolReque
 	now := h.now()
 	opts := h.evalDividendOpts()
 	capRUB := in.CapitalRUB
+	if capRUB <= 0 && h.Cfg != nil && h.Cfg.AllowedTradeAccountID != "" && h.CL != nil && h.CL.Operations != nil {
+		if snap, serr := h.buildSnapshot(ctx, h.Cfg.AllowedTradeAccountID); serr == nil && snap.TotalRUB > 0 {
+			capRUB = snap.TotalRUB
+		}
+	}
 	if capRUB <= 0 {
 		capRUB = 300_000
 	}
@@ -448,7 +463,7 @@ func (h *Handlers) ScanDividendSignals(ctx context.Context, _ *mcp.CallToolReque
 	events := journal.List()
 	quotes := h.fetchMarketQuotesForEvents(ctx, events, now)
 
-	allFuts := h.Cache.Search("", "future", nil, 100)
+	allFuts := h.listMXIFutures(false)
 	front, hasFront := dividend.PickFrontMXI(now, allFuts, opts.MinExpiryDays)
 	var frontPtr *instruments.Instrument
 	var mxiPx, mxiGO float64
@@ -545,7 +560,7 @@ func (h *Handlers) DividendPaperStep(ctx context.Context, _ *mcp.CallToolRequest
 		uidToFund[uid] = name
 	}
 
-	allFuts := h.Cache.Search("", "future", nil, 100)
+	allFuts := h.listMXIFutures(false)
 	front, hasFront := dividend.PickFrontMXI(now, allFuts, opts.MinExpiryDays)
 	var frontPtr *instruments.Instrument
 	if hasFront {
@@ -605,4 +620,587 @@ func (h *Handlers) DividendPaperStep(ctx context.Context, _ *mcp.CallToolRequest
 		Stepped:    true,
 		Portfolios: summaries,
 	}, nil
+}
+
+// SyncBrokerDividendsIn — параметры синхронизации календаря дивидендов через GetDividends брокера.
+type SyncBrokerDividendsIn struct {
+	Tickers      []string `json:"tickers,omitempty" jsonschema:"опциональный список тикеров/UID акций; пусто — все акции из INSTRUMENT_WHITELIST"`
+	LookaheadDay int      `json:"lookahead_days,omitempty" jsonschema:"горизонт сканирования вперёд в календарных днях (по умолчанию 180)"`
+}
+
+// SyncBrokerDividendsOut — итог синхронизации официальных дивидендов брокера в dividend_journal.json.
+type SyncBrokerDividendsOut struct {
+	AsOf           string           `json:"as_of"`
+	CheckedShares  int              `json:"checked_shares"`
+	Added          int              `json:"added"`
+	Updated        int              `json:"updated"`
+	Unchanged      int              `json:"unchanged"`
+	Mismatches     int              `json:"mismatches"`
+	Errors         int              `json:"errors"`
+	ActiveUpcoming []dividend.Event `json:"active_upcoming"`
+}
+
+// SyncBrokerDividends опрашивает Instruments.GetDividends по разрешённым акциям (только RO-токен),
+// добавляет новые предстоящие выплаты и кросс-проверяет уже записанные события (фиксируя отмены и расхождения).
+// Исходную дату объявления уже записанных событий не перетирает (сохраняет zero-lookahead).
+func (h *Handlers) SyncBrokerDividends(ctx context.Context, _ *mcp.CallToolRequest, in SyncBrokerDividendsIn) (*mcp.CallToolResult, SyncBrokerDividendsOut, error) {
+	if err := h.Cache.Ensure(ctx); err != nil {
+		return nil, SyncBrokerDividendsOut{}, fmt.Errorf("instrument cache unavailable: %w", err)
+	}
+	journal, err := h.ensureDividendJournal()
+	if err != nil {
+		return nil, SyncBrokerDividendsOut{}, err
+	}
+	now := h.now()
+	today := now.UTC().Format(time.DateOnly)
+	lookahead := in.LookaheadDay
+	if lookahead <= 0 {
+		lookahead = 180
+	}
+
+	var targets []instruments.Instrument
+	seen := map[string]struct{}{}
+	addTarget := func(raw string) {
+		inst, ok := h.resolveInstrument(ctx, raw)
+		if !ok || inst.UID == "" || inst.Type != "share" || !isRUBOrEmpty(inst.Currency) {
+			return
+		}
+		if _, dup := seen[inst.UID]; dup {
+			return
+		}
+		seen[inst.UID] = struct{}{}
+		targets = append(targets, inst)
+	}
+	if len(in.Tickers) > 0 {
+		for _, t := range in.Tickers {
+			addTarget(t)
+		}
+	} else if h.Cfg != nil {
+		for item := range h.Cfg.Whitelist {
+			addTarget(item)
+		}
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].Ticker < targets[j].Ticker })
+
+	out := SyncBrokerDividendsOut{
+		AsOf:           now.UTC().Format(time.RFC3339),
+		CheckedShares:  len(targets),
+		ActiveUpcoming: []dividend.Event{},
+	}
+	if h.CL == nil || h.CL.Instruments == nil {
+		return nil, out, nil
+	}
+
+	from := timestamppb.New(now.UTC().AddDate(0, 0, -7))
+	to := timestamppb.New(now.UTC().AddDate(0, 0, lookahead))
+
+	for _, inst := range targets {
+		resp, derr := h.CL.Instruments.GetDividends(h.roCtx(ctx), &investapi.GetDividendsRequest{
+			InstrumentId: inst.UID,
+			From:         from,
+			To:           to,
+		})
+		if derr != nil || resp == nil {
+			out.Errors++
+			continue
+		}
+		for _, d := range resp.GetDividends() {
+			if d == nil || d.GetRecordDate() == nil || !d.GetRecordDate().IsValid() {
+				continue
+			}
+			divCur := d.GetDividendNet().GetCurrency()
+			if !isRUBOrEmpty(divCur) {
+				continue
+			}
+			netVal := tinvest.MoneyToFloat(d.GetDividendNet())
+			isCancelled := strings.EqualFold(strings.TrimSpace(d.GetDividendType()), "Cancelled")
+			if netVal <= 0 && !isCancelled {
+				continue
+			}
+			recDate := d.GetRecordDate().AsTime().UTC().Format(time.DateOnly)
+			if recDate < today {
+				continue
+			}
+			var lastBuy string
+			if lb := d.GetLastBuyDate(); lb != nil && lb.IsValid() {
+				lbStr := lb.AsTime().UTC().Format(time.DateOnly)
+				if lbStr <= recDate {
+					lastBuy = lbStr
+				}
+			}
+			evID := dividend.EventID(inst.Ticker, recDate)
+			existing, exists := journal.Get(evID)
+			if exists {
+				// Не перетираем исходную AnnouncementDate и не сбрасываем StatusCancelled.
+				desiredStatus := existing.Status
+				if isCancelled {
+					desiredStatus = dividend.StatusCancelled
+				}
+				desiredLastBuy := existing.LastBuyDate
+				if lastBuy != "" {
+					desiredLastBuy = lastBuy
+				}
+				needUpdate := !existing.BrokerVerified ||
+					math.Abs(existing.BrokerDividendRUB-netVal) > 1e-6 ||
+					existing.BrokerRecordDate != recDate ||
+					existing.Status != desiredStatus ||
+					(lastBuy != "" && (!existing.LastBuyOfficial || existing.LastBuyDate != lastBuy))
+				if !needUpdate {
+					out.Unchanged++
+					continue
+				}
+				ev, uerr := journal.Upsert(dividend.UpsertInput{
+					Ticker:            inst.Ticker,
+					UID:               inst.UID,
+					DividendRUB:       existing.DividendRUB,
+					AnnouncementDate:  existing.AnnouncementDate,
+					RecordDate:        recDate,
+					LastBuyDate:       desiredLastBuy,
+					Status:            desiredStatus,
+					CancelDate:        existing.CancelDate,
+					Source:            existing.Source,
+					SourceURL:         existing.SourceURL,
+					Notes:             existing.Notes,
+					BrokerVerified:    true,
+					BrokerDividendRUB: netVal,
+					BrokerRecordDate:  recDate,
+				}, now)
+				if uerr == nil {
+					out.Updated++
+					if ev.BrokerMismatch != "" {
+						out.Mismatches++
+					}
+				}
+				continue
+			}
+
+			// Новое событие, обнаруженное в официальном календаре брокера.
+			annDate := today
+			if dd := d.GetDeclaredDate(); dd != nil && dd.IsValid() {
+				ddStr := dd.AsTime().UTC().Format(time.DateOnly)
+				if ddStr <= today {
+					annDate = ddStr
+				}
+			}
+			st := dividend.StatusRecommended
+			if isCancelled {
+				st = dividend.StatusCancelled
+			}
+			ev, uerr := journal.Upsert(dividend.UpsertInput{
+				Ticker:            inst.Ticker,
+				UID:               inst.UID,
+				DividendRUB:       netVal,
+				AnnouncementDate:  annDate,
+				RecordDate:        recDate,
+				LastBuyDate:       lastBuy,
+				Status:            st,
+				Source:            "tinvest_api",
+				Notes:             strings.TrimSpace(d.GetDividendType() + " " + d.GetRegularity()),
+				BrokerVerified:    true,
+				BrokerDividendRUB: netVal,
+				BrokerRecordDate:  recDate,
+			}, now)
+			if uerr == nil {
+				out.Added++
+				if ev.BrokerMismatch != "" {
+					out.Mismatches++
+				}
+			}
+		}
+	}
+
+	for _, ev := range journal.List() {
+		if ev.ExDate >= today && ev.Status != dividend.StatusExpired {
+			out.ActiveUpcoming = append(out.ActiveUpcoming, ev)
+		}
+	}
+	return nil, out, nil
+}
+
+// CheckDividendSignals собирает компактный живой срез счёта C4 Post (ALLOWED_TRADE_ACCOUNT_ID)
+// и журнала дивидендов для HTTP-эндпоинта GET /dividend/check (zero-token пречек Orca).
+func (h *Handlers) CheckDividendSignals(ctx context.Context) (dividend.LiveCheckResult, error) {
+	now := h.now()
+	mskNow := now.In(signals.MoscowLocation())
+	opts := h.evalDividendOpts()
+
+	sess := signals.EvaluateSession(now, h.Cfg.SignalEntryStartMin, h.Cfg.SignalEntryEndMin, h.Cfg.SignalEODFlattenStartMin, h.Cfg.SignalMainCloseMin)
+	if h.Cfg == nil || strings.TrimSpace(h.Cfg.AllowedTradeAccountID) == "" {
+		return dividend.EvaluateLivePortfolio(dividend.LiveCheckInput{
+			Now:          now,
+			MSKHour:      mskNow.Hour(),
+			MSKMinute:    mskNow.Minute(),
+			MarketOpen:   false,
+			SessionPhase: sess.SessionPhase,
+			EvalOpts:     opts,
+		}, sess.MSKTime), nil
+	}
+
+	if err := h.Cache.Ensure(ctx); err != nil {
+		return dividend.LiveCheckResult{}, fmt.Errorf("instrument cache unavailable: %w", err)
+	}
+	journal, err := h.ensureDividendJournal()
+	if err != nil {
+		return dividend.LiveCheckResult{}, err
+	}
+	events := journal.List()
+
+	// Выбираем рабочий квартальный фьючерс MXI и парковочный БПИФ (SBFR).
+	allFuts := h.listMXIFutures(false)
+	front, hasFront := dividend.PickFrontMXI(now, allFuts, opts.MinExpiryDays)
+	var frontPtr *instruments.Instrument
+	if hasFront {
+		frontPtr = &front
+	}
+
+	parkUID := strings.TrimSpace(h.Cfg.CashParkingUID)
+	if parkUID == "" {
+		parkUID = strings.TrimSpace(h.Cfg.DividendParkingUID)
+	}
+	var parkInst instruments.Instrument
+	var hasParkInst bool
+	if parkUID != "" {
+		parkInst, hasParkInst = h.resolveInstrument(ctx, parkUID)
+	}
+
+	// Сверяем расписание MOEX с фактическим торговым статусом опорных инструментов
+	// (исключаем ложные запуски в праздничные будние дни РФ).
+	var probeInsts []instruments.Instrument
+	if hasParkInst {
+		probeInsts = append(probeInsts, parkInst)
+	}
+	if frontPtr != nil {
+		probeInsts = append(probeInsts, *frontPtr)
+	}
+	if len(probeInsts) == 0 {
+		for item := range h.Cfg.Whitelist {
+			if inst, ok := h.Cache.Resolve(item); ok && inst.Type == "share" {
+				probeInsts = append(probeInsts, inst)
+				break
+			}
+		}
+	}
+	if sess.MarketOpen && len(probeInsts) > 0 && h.CL != nil && h.CL.MarketData != nil {
+		if statuses, serr := signals.FetchTradingStatuses(h.roCtx(ctx), h.CL.MarketData, probeInsts); serr == nil && len(statuses) > 0 {
+			sess = signals.ReconcileSessionWithBroker(sess, statuses)
+		}
+	}
+
+	acctID := h.Cfg.AllowedTradeAccountID
+	pf, err := h.CL.Operations.GetPortfolio(h.roCtx(ctx), &investapi.PortfolioRequest{
+		AccountId: acctID,
+		Currency:  investapi.PortfolioRequest_RUB.Enum(),
+	})
+	if err != nil {
+		return dividend.LiveCheckResult{}, fmt.Errorf("get portfolio: %w", err)
+	}
+	pos, err := h.CL.Operations.GetPositions(h.roCtx(ctx), &investapi.PositionsRequest{AccountId: acctID})
+	if err != nil {
+		return dividend.LiveCheckResult{}, fmt.Errorf("get positions: %w", err)
+	}
+	if pos.GetLimitsLoadingInProgress() {
+		return dividend.LiveCheckResult{}, fmt.Errorf("broker positions limits loading in progress")
+	}
+	ordsResp, err := h.CL.Orders.GetOrders(h.roCtx(ctx), &investapi.GetOrdersRequest{AccountId: acctID})
+	if err != nil {
+		return dividend.LiveCheckResult{}, fmt.Errorf("get orders: %w", err)
+	}
+
+	// Свободные рубли (за вычетом заблокированных) и доступные лоты бумаг/фьючерсов.
+	var freeRUB, blockedRUB float64
+	for _, m := range pos.GetMoney() {
+		if strings.EqualFold(m.GetCurrency(), "rub") {
+			freeRUB += tinvest.MoneyToFloat(m)
+		}
+	}
+	for _, m := range pos.GetBlocked() {
+		if strings.EqualFold(m.GetCurrency(), "rub") {
+			blockedRUB += tinvest.MoneyToFloat(m)
+		}
+	}
+	freeRUB -= blockedRUB
+	if freeRUB < 0 {
+		freeRUB = 0
+	}
+
+	availSecLots := map[string]int64{}
+	for _, s := range pos.GetSecurities() {
+		if inst, ok := h.resolveInstrument(ctx, s.GetInstrumentUid()); ok && inst.Lot > 0 {
+			availSecLots[s.GetInstrumentUid()] = s.GetBalance() / int64(inst.Lot)
+		}
+	}
+	futBalance := map[string]int64{}
+	for _, fp := range pos.GetFutures() {
+		if fp.GetInstrumentUid() != "" && fp.GetBalance() != 0 {
+			futBalance[fp.GetInstrumentUid()] = fp.GetBalance()
+		}
+	}
+
+	// Индексируем релевантные события журнала по каноническому эмитенту для привязки к открытым акциям.
+	today := now.UTC().Format(time.DateOnly)
+	bestEvByIssuer := map[string]dividend.Event{}
+	for _, ev := range events {
+		if ev.Status == dividend.StatusExpired {
+			continue
+		}
+		iss := dividend.CanonicalIssuer(ev.Ticker)
+		prev, ok := bestEvByIssuer[iss]
+		if !ok {
+			bestEvByIssuer[iss] = ev
+			continue
+		}
+		// Предпочитаем отменённые или ближайшие активные события вокруг текущей даты.
+		prevPast := prev.ExDate < today
+		curPast := ev.ExDate < today
+		if prevPast && !curPast {
+			bestEvByIssuer[iss] = ev
+		} else if prevPast == curPast && ev.RecordDate < prev.RecordDate {
+			bestEvByIssuer[iss] = ev
+		}
+	}
+
+	// Собираем текущие акции, парковочный БПИФ и цены.
+	var positionsSum float64
+	var shares []dividend.LiveSharePosition
+	var parkedValueRUB, parkedPrice float64
+	var parkedAvailLots int64
+	priceUIDs := map[string]struct{}{}
+	if hasParkInst {
+		priceUIDs[parkInst.UID] = struct{}{}
+	}
+	if frontPtr != nil {
+		priceUIDs[frontPtr.UID] = struct{}{}
+	}
+	for uid := range futBalance {
+		priceUIDs[uid] = struct{}{}
+	}
+
+	for _, p := range pf.GetPositions() {
+		qty := tinvest.QuotationToFloat(p.GetQuantity())
+		cur := tinvest.MoneyToFloat(p.GetCurrentPrice())
+		curCur := p.GetCurrentPrice().GetCurrency()
+		if isRUBCashPosition(p) {
+			if cur == 0 {
+				cur = 1.0
+				curCur = "rub"
+			}
+			if qty > 0 {
+				positionsSum += qty * cur
+			}
+			continue
+		}
+		inst, hasInst := h.resolveInstrument(ctx, p.GetInstrumentUid())
+		isFut := strings.EqualFold(p.GetInstrumentType(), "futures") || (hasInst && inst.Type == "future")
+		if isFut {
+			if qty != 0 {
+				if _, exists := futBalance[p.GetInstrumentUid()]; !exists {
+					futBalance[p.GetInstrumentUid()] = int64(math.Round(qty))
+				}
+				priceUIDs[p.GetInstrumentUid()] = struct{}{}
+			}
+			continue
+		}
+		if !isRUBOrEmpty(curCur) {
+			continue
+		}
+		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd())
+		val := qty*cur + qty*nkd
+		if val > 0 {
+			positionsSum += val
+		}
+		if parkUID != "" && strings.EqualFold(p.GetInstrumentUid(), parkUID) {
+			parkedValueRUB = val
+			if cur > 0 {
+				parkedPrice = cur
+			}
+			parkedAvailLots = availSecLots[p.GetInstrumentUid()]
+			continue
+		}
+		if (strings.EqualFold(p.GetInstrumentType(), "share") || (hasInst && inst.Type == "share")) && qty > 0 {
+			ticker := p.GetTicker()
+			var lot int32 = 1
+			if hasInst {
+				if inst.Ticker != "" {
+					ticker = inst.Ticker
+				}
+				if inst.Lot > 0 {
+					lot = inst.Lot
+				}
+			}
+			sp := dividend.LiveSharePosition{
+				UID:           p.GetInstrumentUid(),
+				Ticker:        ticker,
+				Issuer:        dividend.CanonicalIssuer(ticker),
+				Lot:           lot,
+				AvailableLots: availSecLots[p.GetInstrumentUid()],
+				Quantity:      qty,
+				AvgPrice:      tinvest.MoneyToFloat(p.GetAveragePositionPrice()),
+				CurrentPrice:  cur,
+				ValueRUB:      math.Round(val*100) / 100,
+			}
+			if ev, ok := bestEvByIssuer[sp.Issuer]; ok {
+				sp.EventID = ev.ID
+				sp.RecordDate = ev.RecordDate
+				sp.ExDate = ev.ExDate
+				sp.EventStatus = ev.Status
+				sp.BrokerMismatch = ev.BrokerMismatch
+			}
+			shares = append(shares, sp)
+		}
+	}
+	totalRUB := portfolioTotalRUB(pf, positionsSum)
+
+	// Живые последние цены парковочного БПИФ, открытых фьючерсов и front MXI.
+	lastPx := map[string]float64{}
+	if len(priceUIDs) > 0 && h.CL != nil && h.CL.MarketData != nil {
+		uids := make([]string, 0, len(priceUIDs))
+		for u := range priceUIDs {
+			uids = append(uids, u)
+		}
+		if lpResp, lerr := h.CL.MarketData.GetLastPrices(h.roCtx(ctx), &investapi.GetLastPricesRequest{InstrumentId: uids}); lerr == nil && lpResp != nil {
+			for _, lp := range lpResp.GetLastPrices() {
+				if v := tinvest.QuotationToFloat(lp.GetPrice()); v > 0 {
+					lastPx[lp.GetInstrumentUid()] = v
+				}
+			}
+		}
+	}
+	if hasParkInst && lastPx[parkInst.UID] > 0 {
+		parkedPrice = lastPx[parkInst.UID]
+	}
+
+	var mxiPx, mxiGO float64
+	if frontPtr != nil {
+		mxiPx = lastPx[frontPtr.UID]
+		mxiGO = frontPtr.InitialMarginOnSell
+		if h.CL != nil && h.CL.Instruments != nil {
+			if mResp, merr := h.CL.Instruments.GetFuturesMargin(h.roCtx(ctx), &investapi.GetFuturesMarginRequest{InstrumentId: frontPtr.UID}); merr == nil && mResp != nil {
+				if v := tinvest.MoneyToFloat(mResp.GetInitialMarginOnSell()); v > 0 {
+					mxiGO = v
+				}
+			}
+		}
+	}
+
+	var futures []dividend.LiveFuturePosition
+	for uid, signedLots := range futBalance {
+		if signedLots == 0 {
+			continue
+		}
+		inst, hasInst := h.resolveInstrument(ctx, uid)
+		ptVal := 1.0
+		var ticker, exp string
+		if hasInst {
+			ticker = inst.Ticker
+			exp = inst.ExpirationDate
+			if v := inst.PointValueRUB(); v > 0 {
+				ptVal = v
+			}
+		}
+		px := lastPx[uid]
+		notional := math.Abs(float64(signedLots)) * px * ptVal
+		futures = append(futures, dividend.LiveFuturePosition{
+			UID:            uid,
+			Ticker:         ticker,
+			ExpirationDate: exp,
+			SignedLots:     signedLots,
+			CurrentPrice:   px,
+			PointValueRUB:  ptVal,
+			NotionalRUB:    math.Round(notional*100) / 100,
+			NeedsRoll:      dividend.NeedsRoll(now, exp, opts.RollDays),
+		})
+	}
+	sort.Slice(futures, func(i, j int) bool { return futures[i].Ticker < futures[j].Ticker })
+	sort.Slice(shares, func(i, j int) bool { return shares[i].Ticker < shares[j].Ticker })
+
+	var activeOrders []dividend.LiveOrder
+	for _, o := range ordsResp.GetOrders() {
+		switch o.GetExecutionReportStatus() {
+		case investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_FILL,
+			investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_REJECTED,
+			investapi.OrderExecutionReportStatus_EXECUTION_REPORT_STATUS_CANCELLED:
+			continue
+		}
+		rem := o.GetLotsRequested() - o.GetLotsExecuted()
+		if rem <= 0 {
+			continue
+		}
+		ticker := ""
+		if inst, ok := h.resolveInstrument(ctx, o.GetInstrumentUid()); ok {
+			ticker = inst.Ticker
+		}
+		activeOrders = append(activeOrders, dividend.LiveOrder{
+			OrderID:       o.GetOrderId(),
+			InstrumentUID: o.GetInstrumentUid(),
+			Ticker:        ticker,
+			Direction:     o.GetDirection().String(),
+			Status:        o.GetExecutionReportStatus().String(),
+			LotsRemaining: rem,
+			InitialPrice:  tinvest.MoneyToFloat(o.GetInitialSecurityPrice()),
+		})
+	}
+
+	// Загружаем котировки и ADV20 для активных кандидатов только когда рынок открыт.
+	var quotes map[string]dividend.MarketQuote
+	if sess.MarketOpen && len(events) > 0 {
+		quotes = h.fetchMarketQuotesForEvents(ctx, events, now)
+	}
+
+	tradingAllowed, blockedReason := h.Cfg.TradingAllowed()
+	ordersUsed, turnoverUsed := 0, 0.0
+	if h.Risk != nil {
+		ordersUsed, turnoverUsed = h.Risk.TodayUsage()
+	}
+	ordersRem := h.Cfg.MaxOrdersPerDay - ordersUsed
+	if ordersRem < 0 {
+		ordersRem = 0
+	}
+	turnoverRem := h.Cfg.MaxTurnoverPerDay - turnoverUsed
+	if turnoverRem < 0 {
+		turnoverRem = 0
+	}
+
+	var parkedTicker string
+	var parkedLot int32 = 1
+	if hasParkInst {
+		parkedTicker = parkInst.Ticker
+		if parkInst.Lot > 0 {
+			parkedLot = parkInst.Lot
+		}
+	}
+
+	return dividend.EvaluateLivePortfolio(dividend.LiveCheckInput{
+		Now:                    now,
+		MSKHour:                mskNow.Hour(),
+		MSKMinute:              mskNow.Minute(),
+		MarketOpen:             sess.MarketOpen,
+		SessionPhase:           sess.SessionPhase,
+		EntryWindowOpen:        sess.EntryWindowOpen,
+		TradingAllowed:         tradingAllowed,
+		TradingBlockedReason:   blockedReason,
+		AllowHedgedFutures:     h.Cfg.AllowHedgedFutures,
+		AccountID:              acctID,
+		TotalRUB:               totalRUB,
+		FreeRUB:                freeRUB,
+		ParkedUID:              parkUID,
+		ParkedTicker:           parkedTicker,
+		ParkedLot:              parkedLot,
+		ParkedAvailableLots:    parkedAvailLots,
+		ParkedPrice:            parkedPrice,
+		ParkedValueRUB:         parkedValueRUB,
+		ParkingBufferRUB:       h.Cfg.CashParkingBufferRUB,
+		ParkingMinSweepRUB:     h.Cfg.CashParkingMinSweepRUB,
+		ParkingFeeBps:          h.Cfg.CashParkingFeeBps,
+		OrdersRemainingToday:   ordersRem,
+		TurnoverRemainingToday: turnoverRem,
+		SharePositions:         shares,
+		FuturePositions:        futures,
+		OpenOrders:             activeOrders,
+		FrontMXI:               frontPtr,
+		FrontMXIPrice:          mxiPx,
+		FrontMXISellGO:         mxiGO,
+		Events:                 events,
+		Quotes:                 quotes,
+		EvalOpts:               opts,
+	}, sess.MSKTime), nil
 }

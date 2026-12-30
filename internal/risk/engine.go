@@ -369,6 +369,26 @@ func (e *Engine) check(in OrderIntent, inst instruments.Instrument, snap Snapsho
 		if !(requiredCash > 0) || math.IsInf(requiredCash, 0) || !(snap.FreeRUB >= requiredCash) {
 			return 0, fmt.Errorf("%w: free %.2f < %.2f (order %.2f + commission %.2f%%)", ErrInsufficientCash, snap.FreeRUB, requiredCash, sum, feeRate*100)
 		}
+		// Если на счёте открыт хеджирующий шорт фьючерсов FORTS, ни одна спотовая покупка
+		// (включая парковку кэша в SBFR/TMON@) не имеет права уменьшить свободные рубли ниже
+		// обязательного резерва ГО + денежной подушки: БПИФы денежного рынка не являются
+		// залоговым обеспечением на срочном рынке FORTS.
+		if snap.FutureShortNotionalRUB > 0 {
+			reserveFrac := e.cfg.HedgedFuturesMarginReserve
+			if reserveFrac <= 0 {
+				reserveFrac = 0.30
+			}
+			cushionFrac := e.cfg.HedgedFuturesCashCushion
+			if cushionFrac < 0 {
+				cushionFrac = 0
+			}
+			minFreeAfterBuy := snap.FutureShortNotionalRUB*reserveFrac + snap.TotalRUB*cushionFrac
+			if snap.FreeRUB-requiredCash < minFreeAfterBuy-1e-6 {
+				return 0, fmt.Errorf("%w: free RUB after buy %.2f < required FORTS reserve %.2f (short=%.2f * %.0f%% + cushion %.0f%%)",
+					ErrInsufficientMarginReserve, snap.FreeRUB-requiredCash, minFreeAfterBuy,
+					snap.FutureShortNotionalRUB, reserveFrac*100, cushionFrac*100)
+			}
+		}
 		total := snap.TotalRUB
 		if !(total > 0) || math.IsInf(total, 0) {
 			return 0, fmt.Errorf("%w: portfolio total unknown (%v)", ErrPositionShare, total)

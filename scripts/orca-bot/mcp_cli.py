@@ -405,6 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("healthz", parents=[common], help="GET /healthz (no auth)")
     sub.add_parser("signals-check", parents=[common], help="GET /signals/check (Bearer MCP_SECRET)")
+    sub.add_parser("dividend-check", parents=[common], help="GET /dividend/check (Bearer MCP_SECRET)")
     sub.add_parser("dfa-check", parents=[common], help="GET /dfa/check (Bearer MCP_SECRET)")
     sub.add_parser("tools", parents=[common], help="List available MCP tools (tools/list)")
 
@@ -456,11 +457,36 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("scan-dfa", parents=[common], help="Call scan_dfa_signals for ALLOWED_DFA_ACCOUNT_ID")
 
+    p_fm = sub.add_parser("futures-margin", parents=[common], help="Call get_futures_margin (auto-picks front MXI)")
+    p_fm.add_argument("id", nargs="?", default="", help="Optional future ticker/UID (empty = all MXI + IMOEXF)")
+
+    p_sd = sub.add_parser("scan-dividend", parents=[common], help="Call scan_dividend_signals (C4 Post / P5 Post)")
+    p_sd.add_argument("--capital", type=float, default=0.0, help="Capital RUB override (0 = live trade account total)")
+
+    p_sbd = sub.add_parser("sync-dividends", parents=[common], help="Call sync_broker_dividends (RO GetDividends sync)")
+    p_sbd.add_argument("tickers", nargs="*", help="Optional share tickers/UIDs (empty = whitelisted shares)")
+    p_sbd.add_argument("--lookahead-days", type=int, default=180, help="Lookahead horizon in days (default: 180)")
+
+    p_rd = sub.add_parser("record-dividend", parents=[common], help="Call record_dividend_event")
+    p_rd.add_argument("--ticker", required=True, help="MOEX share ticker (e.g. SBER, LKOH)")
+    p_rd.add_argument("--dividend", required=True, type=float, help="Recommended dividend in RUB per share")
+    p_rd.add_argument("--record-date", required=True, help="Record date YYYY-MM-DD")
+    p_rd.add_argument("--announcement-date", default="", help="Board announcement date YYYY-MM-DD")
+    p_rd.add_argument("--last-buy-date", default="", help="Official last buy date YYYY-MM-DD (optional)")
+    p_rd.add_argument("--status", default="recommended", choices=["recommended", "approved", "modified", "cancelled", "expired"])
+    p_rd.add_argument("--cancel-date", default="", help="GOSA cancellation date YYYY-MM-DD")
+    p_rd.add_argument("--source", default="manual", help="Source label (e.g. e-disclosure, smart-lab, moex)")
+    p_rd.add_argument("--source-url", default="", help="Source URL")
+    p_rd.add_argument("--notes", default="", help="Optional notes")
+
+    p_dp = sub.add_parser("dividend-paper", parents=[common], help="Call dividend_paper_step")
+    p_dp.add_argument("--step", action="store_true", help="Advance paper portfolios for today")
+
     p_po = sub.add_parser("post-limit-order", parents=[common], help="Call post_limit_order (guarded to ALLOWED_TRADE_ACCOUNT_ID)")
     p_po.add_argument("--instrument", required=True, help="Ticker or UID from whitelist")
     p_po.add_argument("--direction", required=True, choices=["buy", "sell"])
-    p_po.add_argument("--lots", required=True, type=int, help="Number of LOTS (not shares)")
-    p_po.add_argument("--price", required=True, type=float, help="Limit price per 1 share in RUB")
+    p_po.add_argument("--lots", required=True, type=int, help="Number of LOTS / contracts (not shares)")
+    p_po.add_argument("--price", required=True, type=float, help="Limit price (RUB for spot/ETF/bonds/DFA, points for FORTS futures)")
     p_po.add_argument("--idempotency-key", default="", help="Optional idempotency_key (<= 36 chars)")
 
     p_co = sub.add_parser("cancel-order", parents=[common], help="Call cancel_order (guarded to ALLOWED_TRADE_ACCOUNT_ID)")
@@ -531,6 +557,36 @@ def map_subcommand_to_tool(args: argparse.Namespace, account_id: str) -> Tuple[s
         return "scan_intraday_signals", ({"ids": args.ids} if args.ids else {})
     if cmd == "scan-dfa":
         return "scan_dfa_signals", {}
+    if cmd == "futures-margin":
+        return "get_futures_margin", ({"id": args.id} if args.id else {})
+    if cmd == "scan-dividend":
+        return "scan_dividend_signals", ({"capital_rub": args.capital} if args.capital > 0 else {})
+    if cmd == "sync-dividends":
+        params = {"lookahead_days": args.lookahead_days}
+        if args.tickers:
+            params["tickers"] = args.tickers
+        return "sync_broker_dividends", params
+    if cmd == "record-dividend":
+        params = {
+            "ticker": args.ticker,
+            "dividend_rub": args.dividend,
+            "record_date": args.record_date,
+            "status": args.status,
+            "source": args.source,
+        }
+        if args.announcement_date:
+            params["announcement_date"] = args.announcement_date
+        if args.last_buy_date:
+            params["last_buy_date"] = args.last_buy_date
+        if args.cancel_date:
+            params["cancel_date"] = args.cancel_date
+        if args.source_url:
+            params["source_url"] = args.source_url
+        if args.notes:
+            params["notes"] = args.notes
+        return "record_dividend_event", params
+    if cmd == "dividend-paper":
+        return "dividend_paper_step", {"step": bool(args.step)}
     if cmd == "post-limit-order":
         params = {
             "account_id": account_id,
@@ -559,6 +615,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         if args.cmd == "signals-check":
             emit_json(client.get_json("/signals/check", auth=True), compact=args.compact)
+            return 0
+        if args.cmd == "dividend-check":
+            emit_json(client.get_json("/dividend/check", auth=True), compact=args.compact)
             return 0
         if args.cmd == "dfa-check":
             emit_json(client.get_json("/dfa/check", auth=True), compact=args.compact)

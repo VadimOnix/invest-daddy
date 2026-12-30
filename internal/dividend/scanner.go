@@ -148,7 +148,8 @@ func SizeHedgedPair(
 }
 
 // IsMXIContract проверяет, является ли инструмент квартальным мини-фьючерсом MXI
-// на Индекс МосБиржи (тикеры MMH*/MMM*/MMU*/MMZ*, базовый актив IMOEX/MIX).
+// на Индекс МосБиржи (тикеры MMH*/MMM*/MMU*/MMZ*, базовый актив IMOEX/MIX или
+// «Индекс московской биржи» в живом справочнике T-Invest API).
 func IsMXIContract(in instruments.Instrument) bool {
 	if in.Type != "future" || !strings.EqualFold(in.Currency, "rub") {
 		return false
@@ -162,8 +163,16 @@ func IsMXIContract(in instruments.Instrument) bool {
 	default:
 		return false
 	}
+	if t[3] < '0' || t[3] > '9' {
+		return false
+	}
 	ba := strings.ToUpper(strings.TrimSpace(in.BasicAsset))
-	return ba == "" || strings.Contains(ba, "IMOEX") || strings.Contains(ba, "MIX") || strings.Contains(ba, "MXI")
+	return ba == "" ||
+		strings.Contains(ba, "IMOEX") ||
+		strings.Contains(ba, "MIX") ||
+		strings.Contains(ba, "MXI") ||
+		strings.Contains(ba, "МОСКОВСКОЙ БИРЖИ") ||
+		strings.Contains(ba, "МОСБИРЖ")
 }
 
 // PickFrontMXI динамически выбирает ближайший ликвидный квартальный мини-фьючерс MXI,

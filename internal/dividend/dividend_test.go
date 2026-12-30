@@ -262,3 +262,185 @@ func TestPaperLifecycleRollExCloseDivAndRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestPickFrontMXIRussianBasicAsset(t *testing.T) {
+	futs := []instruments.Instrument{
+		{UID: "u-h7", Ticker: "MMH7", Type: "future", Currency: "rub", BasicAsset: "Индекс московской биржи", ExpirationDate: "2027-03-19", MinPriceIncrement: 0.05, MinPriceIncrementAmount: 0.50},
+		{UID: "u-m7", Ticker: "MMM7", Type: "future", Currency: "rub", BasicAsset: "Индекс московской биржи", ExpirationDate: "2027-06-18", MinPriceIncrement: 0.05, MinPriceIncrementAmount: 0.50},
+		{UID: "u-bad", Ticker: "MMHX", Type: "future", Currency: "rub", BasicAsset: "Индекс московской биржи", ExpirationDate: "2027-03-19", MinPriceIncrement: 0.05, MinPriceIncrementAmount: 0.50},
+		{UID: "u-mix", Ticker: "MXH7", Type: "future", Currency: "rub", BasicAsset: "IMOEX", ExpirationDate: "2027-03-19", MinPriceIncrement: 25, MinPriceIncrementAmount: 25},
+	}
+	if !IsMXIContract(futs[0]) || !IsMXIContract(futs[1]) {
+		t.Fatal("Russian BasicAsset MMH7/MMM7 must be recognized as MXI contracts")
+	}
+	if IsMXIContract(futs[2]) || IsMXIContract(futs[3]) {
+		t.Fatal("invalid ticker MMHX or full MIX MXH7 must NOT match IsMXIContract")
+	}
+	front, ok := PickFrontMXI(time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC), futs, 12)
+	if !ok || front.Ticker != "MMH7" {
+		t.Fatalf("want MMH7 on Dec 30 2026, got %+v (ok=%v)", front, ok)
+	}
+}
+
+func TestEvaluateLivePortfolioLifecycle(t *testing.T) {
+	mmh7 := instruments.Instrument{
+		UID: "u-h7", Ticker: "MMH7", Type: "future", Currency: "rub", BasicAsset: "Индекс московской биржи",
+		ExpirationDate: "2027-03-19", MinPriceIncrement: 0.05, MinPriceIncrementAmount: 0.50, InitialMarginOnSell: 2661.43,
+	}
+	mmm7 := instruments.Instrument{
+		UID: "u-m7", Ticker: "MMM7", Type: "future", Currency: "rub", BasicAsset: "Индекс московской биржи",
+		ExpirationDate: "2027-06-18", MinPriceIncrement: 0.05, MinPriceIncrementAmount: 0.50, InitialMarginOnSell: 2700.0,
+	}
+	ev := Event{
+		ID:               "SBER:2027-03-22",
+		Ticker:           "SBER",
+		Issuer:           "SBER",
+		UID:              "uid-sber",
+		AnnouncementDate: "2027-03-01",
+		RecordDate:       "2027-03-22",
+		LastBuyDate:      "2027-03-19",
+		PreExitDate:      "2027-03-17",
+		ExDate:           "2027-03-22",
+		DividendRUB:      30.0,
+		Status:           StatusRecommended,
+	}
+	opts := DefaultEvalOptions()
+
+	// 1. Вход в новую пару C4 Post на капитале 600k ₽ (весь кэш в SBFR): вычисляется UnparkLots с сохранением 30% ГО + 5% подушки!
+	entryRes := EvaluateLivePortfolio(LiveCheckInput{
+		Now:                    time.Date(2027, 3, 2, 10, 0, 0, 0, time.UTC),
+		MSKHour:                13,
+		MSKMinute:              0,
+		MarketOpen:             true,
+		SessionPhase:           "main",
+		EntryWindowOpen:        true,
+		TradingAllowed:         true,
+		AllowHedgedFutures:     true,
+		AccountID:              "2306508045",
+		TotalRUB:               601_000,
+		FreeRUB:                500,
+		ParkedUID:              "uid-sbfr",
+		ParkedTicker:           "SBFR",
+		ParkedLot:              1,
+		ParkedAvailableLots:    37_000,
+		ParkedPrice:            16.20,
+		ParkedValueRUB:         599_400,
+		ParkingBufferRUB:       500,
+		ParkingMinSweepRUB:     5000,
+		ParkingFeeBps:          4,
+		OrdersRemainingToday:   30,
+		TurnoverRemainingToday: 1_500_000,
+		FrontMXI:               &mmh7,
+		FrontMXIPrice:          2220,
+		FrontMXISellGO:         2661.43,
+		Events:                 []Event{ev},
+		Quotes: map[string]MarketQuote{
+			"SBER": {Ticker: "SBER", UID: "uid-sber", PriorClose: 300, ExecPrice: 300, ADV20RUB: 5e9, Lot: 1, TradingNormal: true},
+		},
+		EvalOpts: opts,
+	}, "2027-03-02T13:00:00+03:00")
+	if !entryRes.Actionable || len(entryRes.Actions) != 1 || entryRes.Actions[0].Type != "DIV_ENTRY_PAIR" {
+		t.Fatalf("expected DIV_ENTRY_PAIR, got %+v", entryRes.Actions)
+	}
+	act := entryRes.Actions[0]
+	if act.FutureContracts != 4 || act.UnparkLots <= 0 || act.RequiredFreeRUBAfter < 50_000 {
+		t.Fatalf("unexpected entry action sizing: %+v", act)
+	}
+
+	// 2. В день ExDate в 17:15 МСК: DIV_EXIT_PAIR с закрытием шорта MMH7 ПЕРВЫМ.
+	exitRes := EvaluateLivePortfolio(LiveCheckInput{
+		Now:                time.Date(2027, 3, 22, 14, 15, 0, 0, time.UTC),
+		MSKHour:            17,
+		MSKMinute:          15,
+		MarketOpen:         true,
+		SessionPhase:       "main",
+		EntryWindowOpen:    true,
+		TradingAllowed:     true,
+		AllowHedgedFutures: true,
+		AccountID:          "2306508045",
+		TotalRUB:           605_000,
+		FreeRUB:            60_000,
+		SharePositions: []LiveSharePosition{{
+			UID: "uid-sber", Ticker: "SBER", Issuer: "SBER", Lot: 1, AvailableLots: 300,
+			Quantity: 300, CurrentPrice: 290, ValueRUB: 87_000,
+			EventID: ev.ID, ExDate: ev.ExDate, EventStatus: StatusApproved,
+		}},
+		FuturePositions: []LiveFuturePosition{{
+			UID: "u-h7", Ticker: "MMH7", ExpirationDate: "2027-06-18",
+			SignedLots: -4, CurrentPrice: 2220, PointValueRUB: 10, NotionalRUB: 88_800,
+		}},
+		FrontMXI:       &mmm7,
+		FrontMXIPrice:  2260,
+		FrontMXISellGO: 2700,
+		EvalOpts:       opts,
+	}, "2027-03-22T17:15:00+03:00")
+	if !exitRes.Actionable || len(exitRes.Actions) != 1 || exitRes.Actions[0].Type != "DIV_EXIT_PAIR" {
+		t.Fatalf("expected DIV_EXIT_PAIR on ExDate >= 17:00 MSK, got %+v", exitRes.Actions)
+	}
+	if exitRes.Actions[0].FutureDirection != "buy" || exitRes.Actions[0].FutureContracts != 4 {
+		t.Fatalf("exit must buy back 4 short contracts first, got %+v", exitRes.Actions[0])
+	}
+
+	// 3. Ролл за <= 5 дней до экспирации имеет приоритет #1 (DIV_ROLL_HEDGE).
+	rollRes := EvaluateLivePortfolio(LiveCheckInput{
+		Now:                time.Date(2027, 3, 15, 10, 0, 0, 0, time.UTC),
+		MSKHour:            13,
+		MSKMinute:          0,
+		MarketOpen:         true,
+		SessionPhase:       "main",
+		TradingAllowed:     true,
+		AllowHedgedFutures: true,
+		AccountID:          "2306508045",
+		TotalRUB:           600_000,
+		FreeRUB:            60_000,
+		SharePositions: []LiveSharePosition{{
+			UID: "uid-sber", Ticker: "SBER", Issuer: "SBER", Lot: 1, AvailableLots: 300,
+			Quantity: 300, CurrentPrice: 300, ValueRUB: 90_000, ExDate: "2027-03-22", EventStatus: StatusApproved,
+		}},
+		FuturePositions: []LiveFuturePosition{{
+			UID: "u-h7", Ticker: "MMH7", ExpirationDate: "2027-03-19",
+			SignedLots: -4, CurrentPrice: 2220, PointValueRUB: 10, NotionalRUB: 88_800, NeedsRoll: true,
+		}},
+		FrontMXI:       &mmm7,
+		FrontMXIPrice:  2260,
+		FrontMXISellGO: 2700,
+		EvalOpts:       opts,
+	}, "2027-03-15T13:00:00+03:00")
+	if !rollRes.Actionable || rollRes.Actions[0].Type != "DIV_ROLL_HEDGE" || rollRes.Actions[0].RollToFutureTicker != "MMM7" {
+		t.Fatalf("expected DIV_ROLL_HEDGE to MMM7, got %+v", rollRes.Actions)
+	}
+
+	// 4. Парковка кэша запрещена, если свободные рубли не превышают FORTS резерв + minSweep!
+	noParkRes := EvaluateLivePortfolio(LiveCheckInput{
+		Now:                  time.Date(2027, 3, 5, 10, 0, 0, 0, time.UTC),
+		MSKHour:              13,
+		MSKMinute:            0,
+		MarketOpen:           true,
+		SessionPhase:         "main",
+		TradingAllowed:       true,
+		AllowHedgedFutures:   true,
+		AccountID:            "2306508045",
+		TotalRUB:             600_000,
+		FreeRUB:              58_000, // резерв = 88800*0.30 + 600000*0.05 = 56640 + 500 = 57140 -> surplus 860 < 5000!
+		ParkedUID:            "uid-sbfr",
+		ParkedTicker:         "SBFR",
+		ParkedLot:            1,
+		ParkedPrice:          16.20,
+		ParkingBufferRUB:     500,
+		ParkingMinSweepRUB:   5000,
+		OrdersRemainingToday: 20,
+		SharePositions: []LiveSharePosition{{
+			UID: "uid-sber", Ticker: "SBER", Issuer: "SBER", Lot: 1, AvailableLots: 300,
+			Quantity: 300, CurrentPrice: 300, ValueRUB: 90_000, ExDate: "2027-03-22", EventStatus: StatusApproved,
+		}},
+		FuturePositions: []LiveFuturePosition{{
+			UID: "u-h7", Ticker: "MMH7", ExpirationDate: "2027-03-19",
+			SignedLots: -4, CurrentPrice: 2220, PointValueRUB: 10, NotionalRUB: 88_800,
+		}},
+		FrontMXI: &mmh7, FrontMXIPrice: 2220, FrontMXISellGO: 2661.43,
+		EvalOpts: opts,
+	}, "2027-03-05T13:00:00+03:00")
+	if noParkRes.Actionable {
+		t.Fatalf("must NOT trigger cash park when free RUB is needed for FORTS margin reserve, got %+v", noParkRes.Actions)
+	}
+}

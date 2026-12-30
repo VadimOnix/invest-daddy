@@ -103,6 +103,16 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 	if err != nil {
 		return risk.Snapshot{}, fmt.Errorf("get portfolio: %w", err)
 	}
+	type futShortEntry struct {
+		uid         string
+		absQty      float64
+		curPrice    float64
+		curCurrency string
+		ptVal       float64
+		initMargin  float64
+	}
+	var futShorts []futShortEntry
+	seenFutUID := map[string]bool{}
 	var positionsSum float64
 	var portfolioRUBCash float64
 	portfolioLots := map[string]int64{}
@@ -119,10 +129,38 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 		}
 		nkd := tinvest.MoneyToFloat(p.GetCurrentNkd())
 		nkdCurrency := p.GetCurrentNkd().GetCurrency()
-		if curCurrency == "" {
-			if inst, ok := h.resolveInstrument(ctx, p.GetInstrumentUid()); ok {
-				curCurrency = inst.Currency
+		inst, hasInst := h.resolveInstrument(ctx, p.GetInstrumentUid())
+		isFuture := !isRUBCashPosition(p) && (strings.EqualFold(p.GetInstrumentType(), "futures") || (hasInst && inst.Type == "future"))
+		if isFuture {
+			if hasInst && !isRUBOrEmpty(inst.Currency) {
+				continue
 			}
+			if !isRUBOrEmpty(curCurrency) && !strings.EqualFold(curCurrency, "pt") {
+				continue
+			}
+			ptVal := 1.0
+			var initMargin float64
+			if hasInst {
+				if v := inst.PointValueRUB(); v > 0 {
+					ptVal = v
+				}
+				initMargin = inst.InitialMarginOnSell
+			}
+			if qty < 0 {
+				seenFutUID[p.GetInstrumentUid()] = true
+				futShorts = append(futShorts, futShortEntry{
+					uid:         p.GetInstrumentUid(),
+					absQty:      math.Abs(qty),
+					curPrice:    cur,
+					curCurrency: curCurrency,
+					ptVal:       ptVal,
+					initMargin:  initMargin,
+				})
+			}
+			continue
+		}
+		if curCurrency == "" && hasInst {
+			curCurrency = inst.Currency
 		}
 		if !isRUBOrEmpty(curCurrency) {
 			continue // не-RUB позиции на мультивалютном счёте не смешиваем как рубли
@@ -132,20 +170,9 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 		}
 		val := qty*cur + qty*nkd
 		if !isRUBCashPosition(p) && !strings.EqualFold(p.GetInstrumentType(), "currency") {
-			inst, hasInst := h.resolveInstrument(ctx, p.GetInstrumentUid())
-			if strings.EqualFold(p.GetInstrumentType(), "futures") || (hasInst && inst.Type == "future") {
-				ptVal := 1.0
-				if hasInst && inst.PointValueRUB() > 0 {
-					ptVal = inst.PointValueRUB()
-				}
-				if qty < 0 {
-					snap.FutureShortNotionalRUB += math.Abs(qty) * cur * ptVal
-				}
-			} else {
-				snap.PositionValueRUB[p.GetInstrumentUid()] += val
-				if (strings.EqualFold(p.GetInstrumentType(), "share") || (hasInst && inst.Type == "share")) && val > 0 {
-					snap.SpotShareValueRUB += val
-				}
+			snap.PositionValueRUB[p.GetInstrumentUid()] += val
+			if (strings.EqualFold(p.GetInstrumentType(), "share") || (hasInst && inst.Type == "share")) && val > 0 {
+				snap.SpotShareValueRUB += val
 			}
 			blocked := int64(math.Round(tinvest.QuotationToFloat(p.GetBlockedLots())))
 			tot := int64(math.Round(qty))
@@ -210,6 +237,55 @@ func (h *Handlers) buildSnapshot(ctx context.Context, accountID string) (risk.Sn
 		for _, fp := range pos.GetFutures() {
 			if fp.GetInstrumentUid() != "" {
 				snap.FutureLots[fp.GetInstrumentUid()] = fp.GetBalance()
+				if fp.GetBalance() < 0 && !seenFutUID[fp.GetInstrumentUid()] {
+					seenFutUID[fp.GetInstrumentUid()] = true
+					ptVal := 1.0
+					var initMargin float64
+					if inst, ok := h.resolveInstrument(ctx, fp.GetInstrumentUid()); ok {
+						if v := inst.PointValueRUB(); v > 0 {
+							ptVal = v
+						}
+						initMargin = inst.InitialMarginOnSell
+					}
+					futShorts = append(futShorts, futShortEntry{
+						uid:        fp.GetInstrumentUid(),
+						absQty:     math.Abs(float64(fp.GetBalance())),
+						ptVal:      ptVal,
+						initMargin: initMargin,
+					})
+				}
+			}
+		}
+	}
+
+	// Вычисляем точный рублёвый номинал открытых коротких фьючерсов через живую цену в пунктах * PointValueRUB.
+	if len(futShorts) > 0 {
+		lastPt := map[string]float64{}
+		if h.CL != nil && h.CL.MarketData != nil {
+			uids := make([]string, 0, len(futShorts))
+			for _, fs := range futShorts {
+				uids = append(uids, fs.uid)
+			}
+			if lpResp, lerr := h.CL.MarketData.GetLastPrices(h.roCtx(ctx), &investapi.GetLastPricesRequest{InstrumentId: uids}); lerr == nil && lpResp != nil {
+				for _, lp := range lpResp.GetLastPrices() {
+					if v := tinvest.QuotationToFloat(lp.GetPrice()); v > 0 {
+						lastPt[lp.GetInstrumentUid()] = v
+					}
+				}
+			}
+		}
+		for _, fs := range futShorts {
+			switch {
+			case lastPt[fs.uid] > 0:
+				snap.FutureShortNotionalRUB += fs.absQty * lastPt[fs.uid] * fs.ptVal
+			case strings.EqualFold(fs.curCurrency, "pt") && fs.curPrice > 0:
+				snap.FutureShortNotionalRUB += fs.absQty * fs.curPrice * fs.ptVal
+			case fs.curPrice > 0:
+				if fs.initMargin > 0 && fs.curPrice < fs.initMargin*3 && fs.curPrice*fs.ptVal > fs.initMargin*3 {
+					snap.FutureShortNotionalRUB += fs.absQty * fs.curPrice * fs.ptVal
+				} else {
+					snap.FutureShortNotionalRUB += fs.absQty * fs.curPrice
+				}
 			}
 		}
 	}
@@ -302,7 +378,7 @@ type PostLimitOrderIn struct {
 	AccountID      string  `json:"account_id" jsonschema:"идентификатор счёта, должен совпадать с ALLOWED_TRADE_ACCOUNT_ID"`
 	InstrumentID   string  `json:"instrument_id" jsonschema:"uid или тикер инструмента из whitelist"`
 	Lots           int64   `json:"lots" jsonschema:"количество ЛОТОВ (не штук!)"`
-	Price          float64 `json:"price" jsonschema:"лимитная цена за 1 инструмент, ₽"`
+	Price          float64 `json:"price" jsonschema:"лимитная цена за 1 инструмент: в ₽ для акций/облигаций/БПИФ/ЦФА; в пунктах для фьючерсов FORTS (например 2218.55 для MMH7)"`
 	Direction      string  `json:"direction" jsonschema:"buy или sell"`
 	IdempotencyKey string  `json:"idempotency_key,omitempty" jsonschema:"ключ идемпотентности (до 36 символов); если не задан — будет сгенерирован. При повторной попытке того же намерения (например, после таймаута) передайте тот же ключ, что вернул предыдущий вызов — это защищает от дублирования заявки, но НЕ бесплатно: каждая попытка (включая ретраи) расходует отдельный дневной слот MAX_ORDERS_PER_DAY"`
 }
@@ -407,6 +483,26 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		inst.AciValue = tinvest.MoneyToFloat(b.GetAciValue())
 		inst.AciCurrency = b.GetAciValue().GetCurrency()
 	}
+	if inst.Type == "future" && h.CL != nil && h.CL.Instruments != nil {
+		// Освежаем актуальное ГО и шаг цены фьючерса FORTS у брокера:
+		// в суточном кэше справочника гарантийное обеспечение может устареть.
+		if mResp, merr := h.CL.Instruments.GetFuturesMargin(h.roCtx(ctx), &investapi.GetFuturesMarginRequest{
+			InstrumentId: inst.UID,
+		}); merr == nil && mResp != nil {
+			if v := tinvest.MoneyToFloat(mResp.GetInitialMarginOnBuy()); v > 0 {
+				inst.InitialMarginOnBuy = v
+			}
+			if v := tinvest.MoneyToFloat(mResp.GetInitialMarginOnSell()); v > 0 {
+				inst.InitialMarginOnSell = v
+			}
+			if v := tinvest.QuotationToFloat(mResp.GetMinPriceIncrement()); v > 0 {
+				inst.MinPriceIncrement = v
+			}
+			if v := tinvest.QuotationToFloat(mResp.GetMinPriceIncrementAmount()); v > 0 {
+				inst.MinPriceIncrementAmount = v
+			}
+		}
+	}
 
 	// Сериализация снапшота и отправки заявки с отменой по ctx.Done().
 	unlock, err := h.lockTrade(ctx)
@@ -429,6 +525,13 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, PostLimitOrderOut{}, err
 	}
 
+	priceType := investapi.PriceType_PRICE_TYPE_CURRENCY
+	if inst.Type == "future" {
+		// Для фьючерсов FORTS (MXI / IMOEXF) лимитная цена в стакане и в risk.checkFuture
+		// задаётся в пунктах (например 2218.55 при шаге 0.05 = 0.50 ₽), поэтому передаём PRICE_TYPE_POINT.
+		priceType = investapi.PriceType_PRICE_TYPE_POINT
+	}
+
 	req := &investapi.PostOrderRequest{
 		AccountId:    in.AccountID,
 		InstrumentId: inst.UID,
@@ -437,14 +540,9 @@ func (h *Handlers) PostLimitOrder(ctx context.Context, _ *mcp.CallToolRequest, i
 		Direction:    directionEnum(in.Direction),
 		OrderType:    investapi.OrderType_ORDER_TYPE_LIMIT,
 		OrderId:      key,
-		// PRICE_TYPE_CURRENCY — цена ВСЕГДА в валюте расчётов (рублях), как её
-		// и посчитал риск-движок. Без явного PriceType брокер для облигаций и
-		// фьючерсов по умолчанию трактует price как PRICE_TYPE_POINT (пункты —
-		// для облигаций это % номинала): та же лимитная цена интерпретировалась
-		// бы на бирже НА ПОРЯДОК иначе, чем проверил риск-движок (например,
-		// 1000 ₽ превратились бы в лимит 1000% номинала). Для акций/валют это
-		// поле не имеет альтернативного смысла, так что ставим его безусловно.
-		PriceType: investapi.PriceType_PRICE_TYPE_CURRENCY,
+		// PRICE_TYPE_CURRENCY для акций/облигаций/БПИФ/ЦФА (цена в рублях);
+		// PRICE_TYPE_POINT для фьючерсов FORTS (цена в пунктах контракта).
+		PriceType: priceType,
 	}
 
 	// Paper-режим (Этап 2): заявка прошла реальный снапшот, риск-движок и

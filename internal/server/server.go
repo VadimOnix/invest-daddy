@@ -56,9 +56,10 @@ func Handler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpProtected)
 	mux.Handle("/mcp/", mcpProtected)
-	// /signals/check, /dfa/check и /bybit/signals/check — закрыты тем же constant-time
-	// Bearer <MCP_SECRET>, что и /mcp (fail-closed: без валидного секрета — 401).
+	// /signals/check, /dividend/check, /dfa/check и /bybit/signals/check — закрыты тем же
+	// constant-time Bearer <MCP_SECRET>, что и /mcp (fail-closed: без валидного секрета — 401).
 	mux.Handle("/signals/check", Auth(cfg.MCPSecret, signalsCheckHandler(cfg, h)))
+	mux.Handle("/dividend/check", Auth(cfg.MCPSecret, dividendCheckHandler(cfg, h)))
 	mux.Handle("/dfa/check", Auth(cfg.MCPSecret, dfaCheckHandler(cfg, h)))
 	mux.Handle("/bybit/signals/check", Auth(cfg.MCPSecret, bybitSignalsCheckHandler(cfg, h)))
 	// /healthz — намеренно БЕЗ Auth: контейнерные healthcheck'и (Docker/Coolify)

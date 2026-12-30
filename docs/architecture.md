@@ -33,10 +33,10 @@ tinvest-mcp / bybit-runner / bybit-bootstrap → bybitapp
   bybitstrategy / bybitrisk → bybit (REST V5)
 ```
 
-- [instruments](../internal/instruments/cache.go) хранит UID, тикеры, лотность и параметры инструментов. [signals](../internal/signals/) считает свечные и биржевые индикаторы, [dfa](../internal/dfa/) ведёт каталог и сканирует ЦФА. [dividend](../internal/dividend/) разделяет журнал событий, расчёт сигналов и бумажный портфель.
+- [instruments](../internal/instruments/cache.go) хранит UID, тикеры, лотность и параметры инструментов. [signals](../internal/signals/) считает свечные и биржевые индикаторы, [dfa](../internal/dfa/) ведёт каталог и сканирует ЦФА. [dividend](../internal/dividend/) разделяет журнал событий, расчёт сигналов, планировщик живого портфеля `C4 Post` ([live.go](../internal/dividend/live.go)) и бумажный портфель.
 - [risk](../internal/risk/) ведёт отдельные дневные счётчики обычного счёта и ЦФА (`counters.json`, `dfa_counters.json`). Журнал и симулятор дивидендов хранятся в `dividend_journal.json` и `dividend_paper.json`. Бумажные лимитные заявки T-Invest живут в памяти процесса.
 - [bybitapp](../internal/bybitapp/runtime.go) связывает [клиент](../internal/bybit/), [планировщик и исполнитель](../internal/bybitstrategy/) с [риском и симулятором](../internal/bybitrisk/). У Bybit свои `bybit_counters.json`, `bybit_risk_state.json`, `bybit_paper_state.json`. Mutex обработчика и исполнителя общий **внутри процесса**. Отдельный runner с сервером им не синхронизирован.
-- Тестовые клиенты — [tinvesttest](../internal/tinvest/tinvesttest/) и [bybittest](../internal/bybit/bybittest/). [orca-bot](../scripts/orca-bot/) содержит MCP CLI, предварительные проверки MOEX и ЦФА, [bybit-bot](../scripts/bybit-bot/) — HTTP-проверку и прямой запуск runner. Скрипты `*_smoke.sh` обращаются к внешним системам. [Проверка инвариантов](../scripts/check_repo_invariants.py) работает локально.
+- Тестовые клиенты — [tinvesttest](../internal/tinvest/tinvesttest/) и [bybittest](../internal/bybit/bybittest/). [orca-bot](../scripts/orca-bot/) содержит MCP CLI и предварительные проверки MOEX (`dividend_precheck.py`, `intraday_precheck.py`) и ЦФА (`dfa_precheck.py`), [bybit-bot](../scripts/bybit-bot/) — HTTP-проверку и прямой запуск runner. Скрипты `*_smoke.sh` обращаются к внешним системам. [Проверка инвариантов](../scripts/check_repo_invariants.py) работает локально.
 - [dividend_strategy](../research/dividend_strategy/) и [superior_strategy](../research/superior_strategy/) собирают данные и проверяют гипотезы вне торгового сервера. Для бэктеста отделяйте время доступности сигнала от исполнения и учитывайте комиссии.
 
 ## Путь лимитной заявки T-Invest
@@ -57,19 +57,19 @@ guardAccount → проверка параметров, UID и ключа → lo
 **Единицы и идентификаторы**
 
 - Тикер `T` неоднозначен. Для Т-Технологий TQBR используйте UID `87db07bc-0e02-4e29-90bb-05e8ef791d7b`. Проверяйте UID и в списке разрешённых инструментов.
-- Количество заявки задаётся в лотах. Все преобразования `units/nano` выполняйте через [money.go](../internal/tinvest/money.go). В MCP проверенная рублёвая цена акций и облигаций отправляется с явным `PRICE_TYPE_CURRENCY`. В `rebalance-29dec` сырая котировка облигации из стакана выражена в процентах номинала и передаётся с `PRICE_TYPE_POINT`. Подмена единиц меняет лимитную цену.
+- Количество заявки задаётся в лотах. Все преобразования `units/nano` выполняйте через [money.go](../internal/tinvest/money.go). В MCP проверенная рублёвая цена акций, облигаций, БПИФ и ЦФА отправляется с явным `PRICE_TYPE_CURRENCY`, а лимитная цена фьючерсов FORTS (`MXI` / `IMOEXF`) задаётся в пунктах и отправляется с `PRICE_TYPE_POINT` после обновления живого ГО (`GetFuturesMargin`). В `rebalance-29dec` сырая котировка облигации из стакана выражена в процентах номинала и передаётся с `PRICE_TYPE_POINT`. Подмена единиц меняет лимитную цену.
 - На цифровом счёте `GetPositions` может вернуть `50004 NotFound`. Чтение восстанавливает остатки из `GetPortfolio`. В торговом снимке такой переход разрешён только для счёта ЦФА, с учётом средств под активные покупки. Остальные ошибки прерывают расчёт.
 
 ## Контракты MCP и HTTP
 
-[server.Handler](../internal/server/server.go) регистрирует инструменты при наличии соответствующего клиента. При включении обеих интеграций доступны 33 инструмента.
+[server.Handler](../internal/server/server.go) регистрирует инструменты при наличии соответствующего клиента. При включении обеих интеграций доступны 34 инструмента.
 
 | Регистрация и назначение | Имена MCP |
 | --- | --- |
 | [T-Invest, счета и операции](../internal/mcptools/read.go) | `list_accounts`, `get_portfolio`, `get_positions`, `get_operations`, `get_trading_status` |
 | T-Invest, рынок | `search_instruments`, `get_last_prices`, `get_order_book`, `get_candles`, `get_market_status`, `get_bond_details`, `get_futures_margin` |
 | [Сигналы MOEX и ЦФА](../internal/mcptools/signals.go) | `scan_intraday_signals`, `scan_dfa_signals` |
-| [Дивиденды](../internal/mcptools/dividend.go) | `scan_dividend_signals` читает, `record_dividend_event` и `dividend_paper_step` меняют локальное состояние |
+| [Дивиденды](../internal/mcptools/dividend.go) | `scan_dividend_signals` читает; `record_dividend_event`, `sync_broker_dividends` и `dividend_paper_step` меняют локальное состояние |
 | [Заявки T-Invest и ЦФА](../internal/mcptools/trade.go) | `get_orders`, `get_order_state`, `post_limit_order`, `cancel_order` |
 | [Bybit, чтение и стратегия](../internal/mcptools/bybit_read.go) | `bybit_get_account`, `bybit_get_positions`, `bybit_get_market_data`, `bybit_get_funding_history`, `bybit_get_executions`, `bybit_get_trading_status`, `bybit_scan_strategy` |
 | [Bybit, заявки и позиции](../internal/mcptools/bybit_trade.go) | `bybit_get_orders`, `bybit_place_order`, `bybit_cancel_order`, `bybit_set_leverage`, `bybit_set_trading_stop` |
@@ -78,7 +78,8 @@ guardAccount → проверка параметров, UID и ключа → lo
 | --- | --- | --- |
 | `/mcp`, `/mcp/` | Bearer | Streamable HTTP MCP. Сохраните `Mcp-Session-Id` из ответа `initialize` до закрытия сессии. |
 | `/healthz` | GET/HEAD без авторизации | Жив ли процесс. Состояние брокера проверяйте отдельно. |
-| `/signals/check` | GET/HEAD, Bearer | `CheckIntradaySignals`, предварительная проверка MOEX |
+| `/signals/check` | GET/HEAD, Bearer | `CheckIntradaySignals`, предварительная проверка интрадей MOEX |
+| `/dividend/check` | GET/HEAD, Bearer | `CheckDividendSignals`, предварительная проверка `C4 Post` (дивиденды + `MXI` хедж + `SBFR`) |
 | `/dfa/check` | GET/HEAD, Bearer | `CheckDFASignals`, предварительная проверка ЦФА |
 | `/bybit/signals/check` | GET/HEAD, Bearer | `CheckBybitSignals`, скан стратегии без исполнения |
 

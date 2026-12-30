@@ -870,4 +870,27 @@ func TestHedgedFuturesRiskControls(t *testing.T) {
 	}, expired, baseSnap); !errors.Is(err, ErrInvalidOrder) {
 		t.Fatalf("want ErrInvalidOrder for expired future, got %v", err)
 	}
+
+	// 9. При открытом шорте MXI покупка SBFR (парковка кэша) не может съесть обязательный FORTS-резерв (30% ГО + 5% подушка).
+	cfg.CashParkingUID = "uid-sbfr"
+	cfg.Whitelist["uid-sbfr"] = struct{}{}
+	sbfr := instruments.Instrument{
+		UID: "uid-sbfr", Ticker: "SBFR", ClassCode: "TQBR", Currency: "rub", Type: "etf", Lot: 1, MinPriceIncrement: 0.01,
+	}
+	parkSnap := baseSnap
+	parkSnap.FutureLots = map[string]int64{"uid-mmh7": -2}
+	parkSnap.FutureShortNotionalRUB = 44_800 // req reserve = 44800*0.30 + 300000*0.05 = 13440 + 15000 = 28440
+	parkSnap.FreeRUB = 35_000                // surplus = 6560 ₽
+	// Покупка SBFR на 10 000 ₽ оставила бы 25 000 < 28 440 -> обязана отклониться ErrInsufficientMarginReserve!
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-sbfr", Lots: 625, Price: 16.00, Direction: "buy",
+	}, sbfr, parkSnap); !errors.Is(err, ErrInsufficientMarginReserve) {
+		t.Fatalf("want ErrInsufficientMarginReserve when parking cash violates FORTS reserve, got %v", err)
+	}
+	// Покупка SBFR на 5 000 ₽ оставляет 30 000 >= 28 440 -> разрешена!
+	if _, err := eng.CheckOrder(OrderIntent{
+		AccountID: "2306508045", InstrumentID: "uid-sbfr", Lots: 312, Price: 16.00, Direction: "buy",
+	}, sbfr, parkSnap); err != nil {
+		t.Fatalf("parking strictly surplus RUB above FORTS reserve should pass, got %v", err)
+	}
 }

@@ -282,11 +282,21 @@ type SecurityPositionOut struct {
 	Blocked int64  `json:"blocked"`
 }
 
+type FuturePositionOut struct {
+	UID            string `json:"uid"`
+	Ticker         string `json:"ticker,omitempty"`
+	Name           string `json:"name,omitempty"`
+	ExpirationDate string `json:"expiration_date,omitempty"`
+	Balance        int64  `json:"balance"`
+	Blocked        int64  `json:"blocked"`
+}
+
 type GetPositionsOut struct {
 	Money                   map[string]float64    `json:"money"` // валюта → остаток
 	BlockedMoney            map[string]float64    `json:"blocked_money,omitempty"`
 	LimitsLoadingInProgress bool                  `json:"limits_loading_in_progress,omitempty"`
 	Securities              []SecurityPositionOut `json:"securities"`
+	Futures                 []FuturePositionOut   `json:"futures,omitempty"`
 }
 
 func (h *Handlers) GetPositions(ctx context.Context, _ *mcp.CallToolRequest, in GetPositionsIn) (*mcp.CallToolResult, GetPositionsOut, error) {
@@ -318,6 +328,13 @@ func (h *Handlers) GetPositions(ctx context.Context, _ *mcp.CallToolRequest, in 
 			sec.Ticker, sec.Name, sec.Lot = inst.Ticker, inst.Name, inst.Lot
 		}
 		out.Securities = append(out.Securities, sec)
+	}
+	for _, fp := range resp.GetFutures() {
+		fut := FuturePositionOut{UID: fp.GetInstrumentUid(), Balance: fp.GetBalance(), Blocked: fp.GetBlocked()}
+		if inst, ok := h.resolveInstrument(ctx, fp.GetInstrumentUid()); ok {
+			fut.Ticker, fut.Name, fut.ExpirationDate = inst.Ticker, inst.Name, inst.ExpirationDate
+		}
+		out.Futures = append(out.Futures, fut)
 	}
 	return nil, out, nil
 }
@@ -823,6 +840,12 @@ func toRubPrice(rawPrice float64, inst instruments.Instrument, resolved bool) fl
 		}
 		return 0
 	}
+	if inst.Type == "future" {
+		if ptVal := inst.PointValueRUB(); ptVal > 0 && isRUBOrEmpty(inst.Currency) {
+			return math.Round(rawPrice*ptVal*1e6) / 1e6
+		}
+		return 0
+	}
 	if isRUBOrEmpty(inst.Currency) {
 		return rawPrice
 	}
@@ -836,6 +859,12 @@ func minStepRUB(inst instruments.Instrument, resolved bool) float64 {
 	if inst.Type == "bond" {
 		if inst.Nominal > 0 && isRUBOrEmpty(inst.NominalCurrency) && isRUBOrEmpty(inst.Currency) {
 			return math.Round((inst.MinPriceIncrement/100.0)*inst.Nominal*1e9) / 1e9
+		}
+		return 0
+	}
+	if inst.Type == "future" {
+		if inst.MinPriceIncrementAmount > 0 && isRUBOrEmpty(inst.Currency) {
+			return inst.MinPriceIncrementAmount
 		}
 		return 0
 	}
@@ -910,9 +939,14 @@ type TradingStatusOut struct {
 	Sandbox                   bool     `json:"sandbox"`
 	TradingAllowed            bool     `json:"trading_allowed"`
 	Reason                    string   `json:"reason,omitempty"`
-	AllowedAccountID          string   `json:"allowed_account_id,omitempty"`
-	CashParkingUID            string   `json:"cash_parking_uid,omitempty"`
-	Whitelist                 []string `json:"whitelist"`
+	AllowedAccountID           string   `json:"allowed_account_id,omitempty"`
+	CashParkingUID             string   `json:"cash_parking_uid,omitempty"`
+	AllowHedgedFutures         bool     `json:"allow_hedged_futures"`
+	HedgedFuturesMarginReserve float64  `json:"hedged_futures_margin_reserve,omitempty"`
+	HedgedFuturesCashCushion   float64  `json:"hedged_futures_cash_cushion,omitempty"`
+	DividendParkingUID         string   `json:"dividend_parking_uid,omitempty"`
+	DividendMaxSlots           int      `json:"dividend_max_slots,omitempty"`
+	Whitelist                  []string `json:"whitelist"`
 	MaxOrderRUB               float64  `json:"max_order_rub"`
 	MaxPositionShare          float64  `json:"max_position_share"`
 	MaxOrdersPerDay           int      `json:"max_orders_per_day"`
@@ -962,9 +996,14 @@ func (h *Handlers) GetTradingStatus(_ context.Context, _ *mcp.CallToolRequest, _
 		Sandbox:                   h.Cfg.Sandbox,
 		TradingAllowed:            allowed,
 		Reason:                    reason,
-		AllowedAccountID:          h.Cfg.AllowedTradeAccountID,
-		CashParkingUID:            h.Cfg.CashParkingUID,
-		Whitelist:                 wl,
+		AllowedAccountID:           h.Cfg.AllowedTradeAccountID,
+		CashParkingUID:             h.Cfg.CashParkingUID,
+		AllowHedgedFutures:         h.Cfg.AllowHedgedFutures,
+		HedgedFuturesMarginReserve: h.Cfg.HedgedFuturesMarginReserve,
+		HedgedFuturesCashCushion:   h.Cfg.HedgedFuturesCashCushion,
+		DividendParkingUID:         h.Cfg.DividendParkingUID,
+		DividendMaxSlots:           h.Cfg.DividendMaxSlots,
+		Whitelist:                  wl,
 		MaxOrderRUB:               h.Cfg.MaxOrderRUB,
 		MaxPositionShare:          h.Cfg.MaxPositionShare,
 		MaxOrdersPerDay:           h.Cfg.MaxOrdersPerDay,
@@ -1017,6 +1056,8 @@ func RegisterRead(s *mcp.Server, h *Handlers) {
 	localAnn := &mcp.ToolAnnotations{ReadOnlyHint: false}
 	mcp.AddTool(s, &mcp.Tool{Name: "record_dividend_event", Annotations: localAnn,
 		Description: "Запись/обновление версионированного дивидендного события (рекомендация СД, утверждение, изменение, отмена ГОСА) в локальный теневой журнал с авторасчётом дат T+1 и RO-сверкой против GetDividends брокера. Заявок на биржу не отправляет."}, h.RecordDividendEvent)
+	mcp.AddTool(s, &mcp.Tool{Name: "sync_broker_dividends", Annotations: localAnn,
+		Description: "Синхронизация и RO-сверка официального календаря дивидендов T-Invest GetDividends по акциям из INSTRUMENT_WHITELIST с локальным журналом dividend_journal.json (добавляет новые выплаты, фиксирует отмены и BrokerMismatch, не перетирая исходную дату объявления). Заявок на биржу не отправляет."}, h.SyncBrokerDividends)
 	mcp.AddTool(s, &mcp.Tool{Name: "dividend_paper_step", Annotations: localAnn,
 		Description: "Просмотр или дневной шаг параллельных виртуальных бумажных портфелей (P5_POST_50K, P5_POST_300K, C4_POST_300K, C4_PRE_300K, C4_POST_600K, BENCH_SBFR/LQDT/TMON@) по рыночным ценам с проверкой баланса до копейки. Заявок на биржу не отправляет."}, h.DividendPaperStep)
 }

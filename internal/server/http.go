@@ -96,3 +96,43 @@ func dfaCheckHandler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
 		_ = json.NewEncoder(w).Encode(res)
 	})
 }
+
+func dividendCheckHandler(cfg *config.Config, h *mcptools.Handlers) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+
+		if h == nil || h.CL == nil {
+			w.WriteHeader(http.StatusNotFound)
+			if r.Method != http.MethodHead {
+				_ = json.NewEncoder(w).Encode(signalsErrorBody{OK: false, Error: "tinvest plugin is not enabled"})
+			}
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), signalsCheckTimeout)
+		defer cancel()
+
+		res, err := h.CheckDividendSignals(ctx)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			if r.Method != http.MethodHead {
+				_ = json.NewEncoder(w).Encode(signalsErrorBody{
+					OK:    false,
+					Error: redactSecrets(err.Error(), cfg),
+				})
+			}
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	})
+}
